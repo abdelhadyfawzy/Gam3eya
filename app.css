@@ -42,7 +42,12 @@
 html, body { margin: 0; min-height: 100%; }
 
 body {
-  background: var(--page);
+  background-color: var(--page);
+  background-image:
+    radial-gradient(circle at 78% 12%, rgba(36, 71, 214, 0.10) 0 150px, transparent 151px),
+    radial-gradient(circle at 78% 12%, transparent 0 200px, rgba(20, 26, 34, 0.07) 201px 202px, transparent 203px);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
   color: var(--ink);
   font-family: var(--font-body);
   font-size: 15px;
@@ -767,6 +772,11 @@ a { color: var(--accent); }
     --red-soft: #2b1512;
     --shadow: 3px 3px 0 rgba(0, 0, 0, 0.55);
     --shadow-lg: 4px 4px 0 rgba(0, 0, 0, 0.6);
+  }
+  body {
+    background-image:
+      radial-gradient(circle at 78% 12%, rgba(79, 211, 154, 0.10) 0 150px, transparent 151px),
+      radial-gradient(circle at 78% 12%, transparent 0 200px, rgba(233, 237, 241, 0.09) 201px 202px, transparent 203px);
   }
   .month-pill { background: var(--ink); color: var(--page); }
   .tick[aria-pressed="true"] { color: var(--page); }
