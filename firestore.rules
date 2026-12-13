@@ -49,7 +49,8 @@ service cloud.firestore {
         && validCircle(request.resource.data, code)
         && request.resource.data.adminUid == resource.data.adminUid;
 
-      allow delete: if false;
+      // مسح الجمعية: الأدمن بس.
+      allow delete: if signedIn() && resource.data.adminUid == request.auth.uid;
 
       match /members/{uid} {
         allow get, list: if signedIn();
@@ -79,7 +80,7 @@ service cloud.firestore {
           && request.resource.data.dataUrl is string
           && request.resource.data.dataUrl.size() <= 950 * 1024
           && request.resource.data.size is number;
-        allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+        allow delete: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin(code));
       }
 
       match /payments/{pid} {
@@ -95,7 +96,8 @@ service cloud.firestore {
           && resource.data.uid == request.auth.uid
           && request.resource.data.uid == request.auth.uid
           && request.resource.data.month == resource.data.month;
-        allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+        // صاحب الدفعة، أو الأدمن لما يمسح الجمعية كلها.
+        allow delete: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin(code));
       }
     }
   }

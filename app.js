@@ -481,6 +481,42 @@
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
 
+  /* مسح الجمعية (الأدمن بس). Firestore ما بيمسحش اللي جوه تلقائي،
+     فبنمسح الأعضاء والدفعات والصور الأول على دفعات (٤٠٠ عملية في المرة)،
+     وبعدين مستند الجمعية نفسه. لو حصلت مشكلة في النص، الجمعية لسه موجودة
+     وبنقدر نجرّب تاني — مش بنسيب نص ممسوح ونص لأ. */
+  function deleteCircle(cb) {
+    var ref = db.collection('circles').doc(S.code);
+    setBusy(true);
+    var groups = ['members', 'payments', 'receipts'];
+    var docs = [];
+    var chain = Promise.resolve();
+    groups.forEach(function (g) {
+      chain = chain.then(function () {
+        return ref.collection(g).get().then(function (q) {
+          q.docs.forEach(function (d) { docs.push(d.ref); });
+        });
+      });
+    });
+    chain.then(function () {
+      var i = 0;
+      function nextChunk() {
+        if (i >= docs.length) return Promise.resolve();
+        var batch = db.batch(), end = Math.min(i + 400, docs.length);
+        for (; i < end; i++) batch.delete(docs[i]);
+        return batch.commit().then(nextChunk);
+      }
+      return nextChunk();
+    }).then(function () {
+      return ref.delete();
+    }).then(function () {
+      setBusy(false);
+      detach();
+      render();
+      if (cb) cb(null, docs.length);
+    }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
   function leaveCircle(cb) {
     var uid = S.uid;
     setBusy(true);
@@ -503,7 +539,7 @@
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
     saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
-    removeMember: removeMember, leaveCircle: leaveCircle,
+    removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
     setTab: function (t) { S.tab = t; S.page = null; S.err = ''; saveTab(); render(); },
     setMonth: function (m) { S.month = m; S.tab = 'month'; S.page = null; render(); }
   };
@@ -908,6 +944,12 @@
       '</div>';
 
     html += '<div class="btn-row"><button class="btn btn--danger btn--small" data-act="leave">خروج من الجمعية</button></div>';
+    if (G.isAdmin()) {
+      html += '<h3 class="sec-title">مسح الجمعية</h3>' +
+        '<div class="card card--note">ده بيمسح الجمعية كلها: الأعضاء، الدفعات، وصور التحويل. ' +
+        'مش هينفع ترجعها تاني.<div class="empty-cta">' +
+        '<button class="btn btn--danger btn--small" data-act="delete-circle">امسح الجمعية</button></div></div>';
+    }
     html += '<div class="card card--note" style="margin-top:14px">البيانات كلها على Firebase بتاعتك، وكل الأعضاء بيشوفوا نفس الحاجة في نفس اللحظة.</div>';
     return html + sign();
   }
@@ -1115,6 +1157,20 @@
 
     if (act === 'save-me') { doSaveMe(); return; }
 
+    if (act === 'delete-circle') {
+      S.page = {
+        type: 'confirm', title: 'مسح الجمعية',
+        text: 'هتمسح الجمعية (' + S.code + ') وكل الأعضاء والدفعات وصور التحويل اللي تحتها. مش هينفع ترجعها تاني.',
+        ok: 'امسح'
+      };
+      pending = function () {
+        G.deleteCircle(function (err) {
+          if (err) { S.err = err.message || String(err); render(); }
+        });
+      };
+      render();
+      return;
+    }
     if (act === 'remove-member') {
       var rmName = el.getAttribute('data-name') || '';
       var rmId = el.getAttribute('data-id');
