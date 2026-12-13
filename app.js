@@ -1,0 +1,1189 @@
+/* ==========================================================================
+   جمعيتي — app.js  (الجزء ١: الأساسيات والبيانات)
+   جمعية شهرية متعددة الأعضاء على Firebase:
+     • Firestore للبيانات (الجمعية، الأعضاء، الدفعات)
+     • صور التحويل جوه Firestore نفسه (مستند لكل صورة، من غير أي تخزين خارجي)
+     • Anonymous auth: كل عضو بيدخل من غير باسورد، ومعاه uid ثابت على جهازه
+
+   كل البيانات تحت circles/{CODE}/... والكود هو المفتاح: اللي معاه الكود
+   بيشوف الجمعية، واللي معاهوش مايشوفش حاجة (الـ Rules هي اللي بتمنع).
+
+   الجزء ٢ فيه الشاشات والأحداث.
+   ========================================================================== */
+(function () {
+  'use strict';
+
+  /* ================= ١. ثوابت ================= */
+  var MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+                'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+  var AR = '٠١٢٣٤٥٦٧٨٩';
+  var MAX_COUNT = 30;
+  var CODE_LEN = 6;
+  var CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // من غير I/O/0/1
+  var LS = { code: 'g3-circle-v1', tab: 'g3-tab-v1' };
+
+  /* ================= ٢. أدوات ================= */
+  function ar(v) { return String(v).replace(/[0-9]/g, function (d) { return AR.charAt(+d); }); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function group(n) {
+    var s = String(Math.round(n || 0)), out = '', i;
+    for (i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 === 0) out += ',';
+      out += s.charAt(i);
+    }
+    return out;
+  }
+  function money(n) { return ar(group(n)); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function todayKey() { var d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1); }
+  function ymAdd(key, n) {
+    var y = +key.slice(0, 4), m = +key.slice(5, 7) - 1 + n;
+    y += Math.floor(m / 12); m = ((m % 12) + 12) % 12;
+    return y + '-' + pad2(m + 1);
+  }
+  function ymDiff(a, b) { return (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7)); }
+  function ymLabel(k) { return MONTHS[+k.slice(5, 7) - 1] + ' ' + ar(k.slice(0, 4)); }
+  function ymName(k) { return MONTHS[+k.slice(5, 7) - 1]; }
+  function toNum(v) {
+    return parseFloat(String(v).replace(/[٠-٩]/g, function (d) { return AR.indexOf(d); }).replace(/[^\d.]/g, '')) || 0;
+  }
+  function normCode(v) { return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LEN); }
+  function newCode() {
+    var out = '', i, buf = null;
+    if (window.crypto && window.crypto.getRandomValues) {
+      buf = new Uint8Array(CODE_LEN);
+      window.crypto.getRandomValues(buf);
+    }
+    for (i = 0; i < CODE_LEN; i++) {
+      var n = buf ? buf[i] : Math.floor(Math.random() * 256);
+      out += CODE_CHARS.charAt(n % CODE_CHARS.length);
+    }
+    return out;
+  }
+  function isNumericPhone(s) { return /^[\d+\s-]{6,}$/.test(String(s || '')); }
+
+  // نسخ للحافظة: WebView أحيانًا ماعندهاش clipboard API
+  function copyText(txt, done) {
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (done) done(true);
+      } catch (e) { if (done) done(false); }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(function () { if (done) done(true); }, fallback);
+    } else fallback();
+  }
+
+  /* ================= ٣. الحالة ================= */
+  var S = {
+    uid: null,
+    code: null,
+    circle: null,
+    members: [],
+    payments: {},     // { '2026-12': { uid: {paidAt, receiptUrl, amount, receiptPath} } }
+    month: todayKey(),
+    tab: 'month',
+    page: null,       // صفحة جوه التاب: {type:'member', id} | {type:'order'} | {type:'receipt', url}
+    joinMode: 'join', // join | create
+    busy: false,
+    err: '',
+    conn: 'ok',       // ok | off
+    ready: false,     // Firebase مظبوط
+    booted: false
+  };
+
+  var app = document.getElementById('app');
+  var db = null, auth = null;
+  var unsubs = [];
+
+  function cfg() { return window.firebaseConfig || {}; }
+  function cfgReady() {
+    var c = cfg();
+    return !!(c.apiKey && c.projectId && c.appId && c.apiKey.length > 10);
+  }
+
+  /* ================= ٤. تشغيل Firebase ================= */
+  function boot() {
+    if (!cfgReady()) { S.booted = true; render(); return; }
+    try {
+      firebase.initializeApp(cfg());
+      auth = firebase.auth();
+      db = firebase.firestore();
+      try { db.enablePersistence({ synchronizeTabs: true }).catch(function () {}); } catch (e) {}
+      S.ready = true;
+      auth.onAuthStateChanged(function (u) {
+        if (u) {
+          S.uid = u.uid; S.booted = true;
+          var saved = null;
+          try { saved = localStorage.getItem(LS.code); } catch (e) {}
+          if (saved) attach(normCode(saved)); else render();
+        } else {
+          auth.signInAnonymously().catch(function (e) {
+            S.booted = true; S.err = friendly(e); render();
+          });
+        }
+      });
+    } catch (e) {
+      S.booted = true; S.err = friendly(e); render();
+    }
+  }
+
+  function friendly(e) {
+    var m = (e && (e.code || e.message)) || 'خطأ';
+    if (String(m).indexOf('auth/') === 0) {
+      if (String(m).indexOf('admin-restricted') > -1) return 'لازم تفعّل الدخول المجهول (Anonymous) في Firebase.';
+      if (String(m).indexOf('api-key') > -1) return 'مفتاح Firebase مش مظبوط. راجع firebase-config.js.';
+      if (String(m).indexOf('operation-not-allowed') > -1) return 'الدخول المجهول مقفول في Firebase. فعّله من Authentication.';
+    }
+    if (String(m).indexOf('permission-denied') > -1) return 'مش مسموح بالعملية دي. راجع الـ Rules.';
+    if (String(m).indexOf('unavailable') > -1) return 'النت واقف أو السيرفر مش بيرد.';
+    if (String(m).indexOf('failed-precondition') > -1) return 'محتاج تفعّل Firestore في Firebase.';
+    return String(m);
+  }
+
+  /* ================= ٥. الربط بالجمعية ================= */
+  function attach(code) {
+    if (!code || code.length !== CODE_LEN) { render(); return; }
+    detach();
+    S.code = code;
+    S.circle = null; S.members = []; S.payments = {};
+    try { localStorage.setItem(LS.code, code); } catch (e) {}
+    render();
+
+    var ref = db.collection('circles').doc(code);
+
+    unsubs.push(ref.onSnapshot(function (snap) {
+      S.conn = 'ok';
+      if (!snap.exists) {
+        S.circle = null;
+        S.err = 'الجمعية ' + code + ' مش موجودة. اتأكد من الكود أو اعمل جمعية جديدة.';
+        detach(true);
+        render();
+        return;
+      }
+      S.circle = snap.data();
+      if (!S.month) S.month = todayKey();
+      render();
+    }, function (e) {
+      S.conn = 'off'; S.err = friendly(e); render();
+    }));
+
+    unsubs.push(ref.collection('members').onSnapshot(function (q) {
+      S.members = q.docs.map(function (d) {
+        var v = d.data() || {};
+        return { id: d.id, name: v.name || '', phone: v.phone || '', joinedAt: v.joinedAt || null };
+      });
+      render();
+    }, function (e) { S.conn = 'off'; S.err = friendly(e); render(); }));
+
+    unsubs.push(ref.collection('payments').onSnapshot(function (q) {
+      var map = {};
+      q.docs.forEach(function (d) {
+        var v = d.data() || {};
+        if (!v.month || !v.uid) return;
+        if (!map[v.month]) map[v.month] = {};
+        map[v.month][v.uid] = v;
+      });
+      S.payments = map;
+      render();
+    }, function (e) { S.conn = 'off'; S.err = friendly(e); render(); }));
+  }
+
+  function detach(keepCode) {
+    unsubs.forEach(function (u) { try { u(); } catch (e) {} });
+    unsubs = [];
+    S.circle = null; S.members = []; S.payments = {};
+    if (!keepCode) {
+      S.code = null;
+      try { localStorage.removeItem(LS.code); } catch (e) {}
+    }
+  }
+
+  /* ================= ٦. حسابات الجمعية ================= */
+  function C() { return S.circle || { name: '', amount: 0, count: 0, start: todayKey(), order: [], adminUid: '' }; }
+  function amount() { return +C().amount || 0; }
+  function count() { return +C().count || 0; }
+  function startKey() { return C().start || todayKey(); }
+  function lastKey() { return ymAdd(startKey(), Math.max(1, count()) - 1); }
+  function setupReady() { return amount() > 0 && count() >= 2 && !!C().start; }
+
+  // ترتيب الشهور: order في مستند الجمعية، وأي حد مش موجود فيه بيلحق بالآخر
+  // حسب وقت الانضمام. كده الانضمام مش محتاج يكتب على مستند الجمعية.
+  function orderedMembers() {
+    var byId = {}, listed = [], rest = [];
+    S.members.forEach(function (m) { byId[m.id] = m; });
+    (C().order || []).forEach(function (id) {
+      if (byId[id] && !listed.some(function (x) { return x.id === id; })) listed.push(byId[id]);
+    });
+    S.members.slice().sort(function (a, b) {
+      var ta = a.joinedAt && a.joinedAt.seconds ? a.joinedAt.seconds : 0;
+      var tb = b.joinedAt && b.joinedAt.seconds ? b.joinedAt.seconds : 0;
+      if (ta !== tb) return ta - tb;
+      return a.id < b.id ? -1 : 1;
+    }).forEach(function (m) {
+      if (!listed.some(function (x) { return x.id === m.id; })) rest.push(m);
+    });
+    return listed.concat(rest);
+  }
+  function turnIndex(id) {
+    var list = orderedMembers(), i;
+    for (i = 0; i < list.length; i++) if (list[i].id === id) return i; // 0-based
+    return -1;
+  }
+  function memberMonth(id) {
+    var i = turnIndex(id);
+    return i < 0 ? null : ymAdd(startKey(), i);
+  }
+  function collectorOf(monthKey) {
+    var list = orderedMembers(), i = ymDiff(startKey(), monthKey);
+    return (i >= 0 && i < list.length) ? list[i] : null;
+  }
+  function me() {
+    var i;
+    for (i = 0; i < S.members.length; i++) if (S.members[i].id === S.uid) return S.members[i];
+    return null;
+  }
+  function paidMap(monthKey) { return S.payments[monthKey] || {}; }
+  function paidCount(monthKey) { return Object.keys(paidMap(monthKey)).filter(function (id) { return !!memberById(id); }).length; }
+  function memberById(id) {
+    var i;
+    for (i = 0; i < S.members.length; i++) if (S.members[i].id === id) return S.members[i];
+    return null;
+  }
+  function paidMonthsFor(id) {
+    var n = 0;
+    Object.keys(S.payments).forEach(function (k) { if (S.payments[k][id]) n++; });
+    return n;
+  }
+  function circleMonths() {
+    var out = [], i;
+    for (i = 0; i < Math.max(1, count()); i++) out.push(ymAdd(startKey(), i));
+    return out;
+  }
+
+  /* ================= ٧. الكتابة على Firebase ================= */
+  function setBusy(v) { S.busy = v; render(); }
+
+  function joinCircle(code, name, phone, isCreate, cb) {
+    var uid = S.uid;
+    var ref = db.collection('circles').doc(code);
+
+    if (isCreate) {
+      var doc = {
+        code: code,
+        name: '',
+        amount: 0,
+        count: 5,
+        start: todayKey(),
+        order: [uid],
+        adminUid: uid,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      };
+      setBusy(true);
+      ref.set(doc).then(function () {
+        return ref.collection('members').doc(uid).set({
+          uid: uid, name: name, phone: phone,
+          joinedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+      }).then(function () {
+        setBusy(false);
+        S.month = todayKey();
+        attach(code);
+        if (cb) cb(null);
+      }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+      return;
+    }
+
+    // انضمام: نتأكد إن الجمعية موجودة الأول
+    setBusy(true);
+    ref.get().then(function (snap) {
+      if (!snap.exists) { var err = new Error('code-not-found'); err.code = 'code-not-found'; throw err; }
+      return ref.collection('members').doc(uid).set({
+        uid: uid, name: name, phone: phone,
+        joinedAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+    }).then(function () {
+      setBusy(false);
+      attach(code);
+      if (cb) cb(null);
+    }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  function saveSettings(patch, cb) {
+    if (!S.code) return;
+    setBusy(true);
+    db.collection('circles').doc(S.code).update(patch).then(function () {
+      setBusy(false); if (cb) cb(null);
+    }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  function saveMe(patch, cb) {
+    if (!S.code || !S.uid) return;
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(S.uid)
+      .set(patch, { merge: true }).then(function () {
+        setBusy(false); if (cb) cb(null);
+      }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  function payId(monthKey, uid) { return monthKey + '__' + uid; }
+
+  function markPaid(monthKey, paid, cb) {
+    if (!S.code || !S.uid) return;
+    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
+    setBusy(true);
+    var op = paid
+      ? ref.set({
+          uid: S.uid, month: monthKey, amount: amount(),
+          paidAt: firebase.firestore.FieldValue.serverTimestamp()
+        }, { merge: true })
+      : ref.delete();
+    op.then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  // الدفعة نفسها بتشيل علامة بس (hasReceipt)، والصورة في مستند لوحده
+  // عشان فتح الشهر ما ينزّلش صور حد.
+  function setReceiptFlag(monthKey, size, cb) {
+    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
+    ref.set({
+      uid: S.uid, month: monthKey, amount: amount(),
+      hasReceipt: true, receiptSize: size,
+      paidAt: firebase.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).then(function () { if (cb) cb(null); })
+      .catch(function (e) { if (cb) cb(e); });
+  }
+
+  /* رفع صورة التحويل:
+     بنصغّرها في الكانفس الأول (أقصى ١٢٠٠ بكسل، JPEG) عشان الرفع يبقى سريع
+     والمستند مايكبرش، وبعدين بنحفظها في مستند لوحده في Firestore.
+     ملاحظة للـ APK: دي نقطة التحويل الوحيدة لصورة الكاميرا — لو هتعمل
+     Capacitor، غيّر pickImage() تحت لـ Camera.getPhoto() وخلّي الباقي زي ما هو. */
+  function pickImage(cb) {
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.style.position = 'fixed';
+    input.style.top = '-1000px';
+    document.body.appendChild(input);
+    input.addEventListener('change', function () {
+      var f = input.files && input.files[0];
+      document.body.removeChild(input);
+      if (f) cb(f);
+    });
+    input.click();
+  }
+
+  function shrinkImage(file, cb) {
+    try {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var img = new Image();
+        img.onload = function () {
+          var max = 700;
+          var w = img.width, h = img.height;
+          if (w > max || h > max) {
+            var r = Math.min(max / w, max / h);
+            w = Math.round(w * r); h = Math.round(h * r);
+          }
+          var cv = document.createElement('canvas');
+          cv.width = w; cv.height = h;
+          cv.getContext('2d').drawImage(img, 0, 0, w, h);
+          cb(cv.toDataURL('image/jpeg', 0.5));
+        };
+        img.onerror = function () { cb(null); };
+        img.src = reader.result;
+      };
+      reader.onerror = function () { cb(null); };
+      reader.readAsDataURL(file);
+    } catch (e) { cb(null); }
+  }
+
+  var RECEIPT_LIMIT = 900 * 1024; // ٩٠٠ كيلو، والحد الأقصى للمستند ١ ميجا
+
+  function uploadReceipt(file, monthKey, cb) {
+    setBusy(true);
+    shrinkImage(file, function (dataUrl) {
+      if (!dataUrl) { setBusy(false); cb(new Error('مش قادر أقرا الصورة دي. جرّب صورة تانية.')); return; }
+      if (dataUrl.length > RECEIPT_LIMIT) {
+        setBusy(false);
+        cb(new Error('الصورة لسه كبيرة (' + Math.round(dataUrl.length / 1024) + ' كيلو). صوّر الشاشة من بعيد شوية أو قصّها وجرّب تاني.'));
+        return;
+      }
+      var ref = db.collection('circles').doc(S.code).collection('receipts').doc(payId(monthKey, S.uid));
+      ref.set({
+        uid: S.uid, month: monthKey, dataUrl: dataUrl, size: dataUrl.length,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      }).then(function () {
+        return new Promise(function (res, rej) {
+          setReceiptFlag(monthKey, dataUrl.length, function (e) { e ? rej(e) : res(); });
+        });
+      }).then(function () {
+        receiptCache[payId(monthKey, S.uid)] = dataUrl;
+        setBusy(false); cb(null);
+      }).catch(function (e) { setBusy(false); cb(e); });
+    });
+  }
+
+  // كاش الصور في الذاكرة للجلسة: الصورة بتتنزّل لما حد يدوس عليها بس.
+  var receiptCache = {};
+  function openReceipt(monthKey, uid, done) {
+    var key = payId(monthKey, uid);
+    if (receiptCache[key]) { done(null, receiptCache[key]); return; }
+    db.collection('circles').doc(S.code).collection('receipts').doc(key).get()
+      .then(function (snap) {
+        if (!snap.exists || !snap.data() || !snap.data().dataUrl) { done(new Error('مفيش صورة محفوظة للشهر ده.')); return; }
+        receiptCache[key] = snap.data().dataUrl;
+        done(null, receiptCache[key]);
+      }).catch(function (e) { done(e); });
+  }
+
+  function leaveCircle(cb) {
+    var uid = S.uid;
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(uid).delete()
+      .then(function () { setBusy(false); detach(); render(); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  /* تصدير للجزء ٢ (الشاشات) */
+  window.__G3 = {
+    S: S, ar: ar, money: money, esc: esc, pad2: pad2, toNum: toNum,
+    todayKey: todayKey, ymAdd: ymAdd, ymDiff: ymDiff, ymLabel: ymLabel, ymName: ymName,
+    normCode: normCode, newCode: newCode, isNumericPhone: isNumericPhone, copyText: copyText,
+    MONTHS: MONTHS, AR: AR, MAX_COUNT: MAX_COUNT, CODE_LEN: CODE_LEN, LS: LS,
+    cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach,
+    C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
+    setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
+    memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
+    paidCount: paidCount, memberById: memberById, paidMonthsFor: paidMonthsFor,
+    circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
+    saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid,
+    pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt, leaveCircle: leaveCircle,
+    setTab: function (t) { S.tab = t; S.page = null; S.err = ''; saveTab(); render(); },
+    setMonth: function (m) { S.month = m; S.tab = 'month'; S.page = null; render(); }
+  };
+
+  /* ================= ٨. الحفظ المحلي للتاب ================= */
+  function saveTab() {
+    try { localStorage.setItem(LS.tab, S.tab); } catch (e) {}
+  }
+  function loadTab() {
+    var t = null;
+    try { t = localStorage.getItem(LS.tab); } catch (e) {}
+    if (t === 'members' || t === 'history' || t === 'setup') S.tab = t;
+  }
+
+  /* ================= ٩. الرسم (بيتنادى من الجزء ٢) ================= */
+  var R = null; // بيتظبط في الجزء ٢
+  function render() {
+    if (R) { R(); return; }
+    if (app) app.innerHTML = '<div class="boot">لحظة…</div>';
+  }
+  window.__G3.setRender = function (fn) { R = fn; };
+
+  loadTab();
+  boot();
+})();
+/* ==========================================================================
+   جمعيتي — app.part2.js  (الجزء ٢: الشاشات والأحداث)
+   بيكمل الجزء ١ عن طريق window.__G3. مفيش أي حالة هنا غير pendingConfirm.
+   ========================================================================== */
+(function () {
+  'use strict';
+
+  var G = window.__G3;
+  var S = G.S;
+  var ar = G.ar, money = G.money, esc = G.esc, ymAdd = G.ymAdd, ymDiff = G.ymDiff,
+      ymLabel = G.ymLabel, ymName = G.ymName, todayKey = G.todayKey, toNum = G.toNum,
+      normCode = G.normCode, newCode = G.newCode, copyText = G.copyText,
+      isNumericPhone = G.isNumericPhone, MONTHS = G.MONTHS, MAX_COUNT = G.MAX_COUNT,
+      CODE_LEN = G.CODE_LEN;
+
+  var app = document.getElementById('app');
+  var pending = null;       // دالة التأكيد المعلّقة
+  var flash = '';           // رسالة قصيرة بعد نسخ الكود مثلًا
+
+  var ICONS = {
+    month: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="3.2"/><path d="M8 3.2v3.2M16 3.2v3.2M3.5 10.2h17"/></svg>',
+    members: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.2" cy="8.4" r="3.3"/><path d="M3.4 19.6c.6-3 2.9-4.7 5.8-4.7s5.2 1.7 5.8 4.7"/><path d="M16.2 5.9a3.1 3.1 0 0 1 0 5.9"/><path d="M17.6 15.3c1.8.6 2.9 2.1 3.2 4.3"/></svg>',
+    history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 12a8.2 8.2 0 1 1-2.7-6.1"/><path d="M20.4 3.4v4.7h-4.7"/><path d="M12 7.6V12l3 1.9"/></svg>',
+    setup: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.2v2.4M12 18.4v2.4M4.8 7.9l2 1.2M17.2 14.9l2 1.2M4.8 16.1l2-1.2M17.2 9.1l2-1.2"/></svg>'
+  };
+  var CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.6l4.8 4.8L19.5 7.2"/></svg>';
+
+  /* ================= أجزاء مشتركة ================= */
+  function topbar() {
+    var c = G.C();
+    var sub = c.name ? esc(c.name) : 'جمعية شهرية';
+    return '<div class="topbar"><div class="brand"><b>جمعيتي</b><span>' + sub + '</span></div>' +
+      (S.code ? '<button class="code-btn" data-act="copy-code">' + esc(S.code) + '</button>' : '') +
+      '</div>';
+  }
+  function tabbar() {
+    var tabs = [
+      { id: 'month', label: 'الشهر', icon: 'month' },
+      { id: 'members', label: 'الأعضاء', icon: 'members' },
+      { id: 'history', label: 'السجل', icon: 'history' },
+      { id: 'setup', label: 'الإعداد', icon: 'setup' }
+    ];
+    return '<nav class="tabbar" role="tablist">' + tabs.map(function (t) {
+      return '<button class="tab" role="tab" data-act="tab" data-tab="' + t.id + '"' +
+        ' aria-selected="' + (S.tab === t.id && !S.page ? 'true' : 'false') + '">' +
+        '<span class="ico">' + ICONS[t.icon] + '</span>' + t.label + '</button>';
+    }).join('') + '</nav>';
+  }
+  function sign() { return '<div class="sign">powered by abdelhady fawzy</div>'; }
+  function banner() {
+    var out = '';
+    if (S.err) out += '<div class="banner banner--err">' + esc(S.err) + '</div>';
+    else if (S.conn === 'off') out += '<div class="banner banner--warn">مش قادر أوصل للسيرفر. اللي شايفه آخر حاجة محفوظة.</div>';
+    if (flash) out += '<div class="banner banner--info">' + esc(flash) + '</div>';
+    return out;
+  }
+  function busyLine() {
+    return S.busy ? '<div class="banner banner--info">بيتم الحفظ…</div>' : '';
+  }
+  function codeCard() {
+    return '<div class="card card--flat">' +
+      '<div class="hrow"><span>كود الجمعية</span><b style="font-size:20px;letter-spacing:3px;direction:ltr">' + esc(S.code) + '</b></div>' +
+      '<div class="hint" style="margin-top:6px;font-size:11.5px;color:var(--ink-3)">ابعت الكود ده للأعضاء. اللي معاه الكود بس هو اللي يشوف الجمعية.</div>' +
+      '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="copy-code">انسخ الكود</button>' +
+      '<button class="btn btn--ghost btn--small" data-act="share-code">ابعته</button></div>' +
+      '</div>';
+  }
+
+  /* ================= شاشة: Firebase لسه مش مظبوط ================= */
+  function screenNotReady() {
+    return '<div class="join-wrap">' +
+      '<div class="join-logo"><img src="icon-192.png" alt=""></div>' +
+      '<h1 class="join-title">جمعيتي</h1>' +
+      '<p class="join-sub">التطبيق لسه محتاج مفاتيح Firebase بتاعتك.</p>' +
+      '<div class="card card--note"><b>خطوتين وخلاص:</b><br>' +
+      '١. افتح ملف <b>firebase-config.js</b> وحط الـ firebaseConfig بتاعتك مكان الخانات الفاضية.<br>' +
+      '٢. ارفع الملفات تاني على GitHub Pages، وافتح الصفحة من جديد.' +
+      '<div class="empty-cta"><button class="btn btn--small" data-act="reload">جرّب تاني</button></div></div>' +
+      '<div class="card card--note" style="margin-top:14px">محتاج تفعّل حاجتين في Firebase Console: ' +
+      '<b>Authentication</b> (Anonymous) و<b>Firestore</b>، وتلزق الـ Rules. الخطوات كاملة معاك في الرسالة.</div>' +
+      sign() + '</div>';
+  }
+
+  /* ================= شاشة: الدخول / إنشاء جمعية ================= */
+  function screenJoin() {
+    var isCreate = S.joinMode === 'create';
+    return '<div class="join-wrap">' +
+      '<div class="join-logo"><img src="icon-192.png" alt=""></div>' +
+      '<h1 class="join-title">جمعيتي</h1>' +
+      '<p class="join-sub">جمعية شهرية: مين بيقبض الشهر ده، مين دفع، ومين لسه.</p>' +
+      banner() + busyLine() +
+      '<div class="seg">' +
+        '<button data-act="mode" data-mode="join" aria-selected="' + (!isCreate) + '">عندي كود</button>' +
+        '<button data-act="mode" data-mode="create" aria-selected="' + (isCreate) + '">جمعية جديدة</button>' +
+      '</div>' +
+      '<div class="card form">' +
+        '<div class="field"><label for="j-name">اسمك</label>' +
+        '<input class="inp inp--text" id="j-name" type="text" maxlength="30" placeholder="الاسم اللي الأعضاء يعرفوه" autocomplete="off"></div>' +
+        '<div class="field"><label for="j-phone">رقم انستاباي بتاعك</label>' +
+        '<input class="inp inp--text phone" id="j-phone" type="text" inputmode="tel" maxlength="30" placeholder="01xxxxxxxxx أو اسم@instapay" autocomplete="off">' +
+        '<span class="hint">ده الرقم اللي الأعضاء هيحوّلوا عليه في شهرك.</span></div>' +
+        (isCreate ? '' :
+          '<div class="field"><label for="j-code">كود الجمعية</label>' +
+          '<input class="inp inp--code" id="j-code" type="text" maxlength="' + CODE_LEN + '" placeholder="ABC123" autocomplete="off" autocapitalize="characters"></div>') +
+      '</div>' +
+      '<div class="btn-row"><button class="btn" data-act="join-submit"' + (S.busy ? ' disabled' : '') + '>' +
+        (isCreate ? 'اعمل الجمعية' : 'دخل الجمعية') + '</button></div>' +
+      '<div class="card card--note" style="margin-top:16px">' +
+        (isCreate ? 'هنعملك كود، وانت تبعت الكود للأعضاء يدخلوا بيه. مفيش باسورد ولا إيميل.'
+                  : 'الكود بيفتح نفس الجمعية لكل الأعضاء في نفس اللحظة.') +
+      '</div>' + sign() + '</div>';
+  }
+
+  /* ================= شاشة: الشهر ================= */
+  function monthNav() {
+    var m = S.month, first = G.startKey(), last = G.lastKey();
+    var canPrev = G.setupReady() ? ymDiff(first, m) > 0 : false;
+    var canNext = G.setupReady() ? ymDiff(m, last) > 0 : false;
+    return '<div class="month-nav">' +
+      '<button class="nav-btn" data-act="prev" aria-label="الشهر اللي فات"' + (canPrev ? '' : ' disabled') + '>&#8250;</button>' +
+      '<div class="month-pill">' + ymLabel(m) + '</div>' +
+      '<button class="nav-btn" data-act="next" aria-label="الشهر الجاي"' + (canNext ? '' : ' disabled') + '>&#8249;</button>' +
+      '</div>' +
+      (m !== todayKey() ? '<button class="back-today" data-act="today">&#8226; ارجع للشهر الحالي</button>' : '');
+  }
+
+  function collectorCard(monthKey) {
+    var c = G.C();
+    var col = G.collectorOf(monthKey);
+    var pot = G.amount() * G.count();
+    var got = G.paidCount(monthKey) * G.amount();
+    var left = Math.max(0, pot - got);
+    var pct = pot > 0 ? Math.min(100, Math.round((got / pot) * 100)) : 0;
+    var allPaid = G.paidCount(monthKey) >= G.count();
+
+    var html = '<section class="card card--hero">' +
+      '<div class="collect-label"><span>بيقبض الشهر ده</span>' +
+      (col && col.id === S.uid ? '<span class="chip">ده انت</span>' : '') + '</div>';
+
+    if (col) {
+      html += '<div class="collect-name">' + esc(col.name) + '</div>';
+      html += '<div class="ipay-box"><div class="ipay-l"><span>انستاباي</span>' +
+        '<div class="ipay-num">' + esc(col.phone || '—') + '</div></div>' +
+        (col.phone ? '<button class="ipay-copy" data-act="copy-phone" data-phone="' + esc(col.phone) + '">انسخ</button>' : '') +
+        '</div>';
+    } else {
+      html += '<div class="collect-name">لسه محدش</div>' +
+        '<div class="ipay-box"><div class="ipay-l"><span>انستاباي</span>' +
+        '<div class="ipay-num" style="font-size:15px;font-weight:700">الشهر ده مالوش دور</div></div></div>';
+    }
+
+    html += '<div class="hero-rows">' +
+      '<div class="hrow"><span>من كل واحد</span><b>' + money(G.amount()) + ' ج</b></div>' +
+      '<div class="hrow"><span>القبض كله</span><b class="accent">' + money(pot) + ' ج</b></div>' +
+      '<div class="hrow"><span>اتحصل</span><b class="' + (got >= pot && pot > 0 ? 'good' : '') + '">' + money(got) + ' ج</b></div>' +
+      '<div class="hrow"><span>الباقي</span><b class="' + (left > 0 ? 'warn' : 'good') + '">' + (left > 0 ? money(left) + ' ج' : 'خلص') + '</b></div>' +
+      '</div>' +
+      '<div class="bar" data-done="' + (allPaid ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
+      '<div class="bar-note"><span>دفع <b>' + ar(G.paidCount(monthKey)) + ' من ' + ar(G.count()) + '</b></span>' +
+      '<span><b>' + ar(pct) + '%</b></span></div>' +
+      '</section>';
+    return html;
+  }
+
+  function myPayCard(monthKey) {
+    var m = G.me();
+    if (!m) return '';
+    var pay = G.paidMap(monthKey)[S.uid];
+    var paid = !!pay;
+    return '<div class="card">' +
+      '<div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
+      '<b class="' + (paid ? 'good' : 'warn') + '">' + (paid ? 'متسجل ✓' : 'لسه') + '</b></div>' +
+      '<div class="btn-row" style="margin-top:0">' +
+        '<button class="btn ' + (paid ? 'btn--ghost' : 'btn--green') + ' btn--small" data-act="toggle-me" data-paid="' + (paid ? 1 : 0) + '">' +
+          (paid ? 'شيل علامة الدفع' : 'سجّل إنك دفعت') + '</button>' +
+        '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '">' +
+          (pay && pay.receiptUrl ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل') + '</button>' +
+      '</div>' +
+      (pay && pay.hasReceipt
+        ? '<div style="margin-top:10px;font-size:11.5px;color:var(--ink-3)">صورة التحويل مرفوعة ✓ — دوس على «صورة» في اللستة تحت تشوفها.</div>'
+        : '') +
+      '</div>';
+  }
+
+  function receiptBtn(monthKey, uid, has) {
+    if (!has) return '';
+    return '<button class="receipt receipt--btn" data-act="receipt" data-month="' + monthKey + '" data-uid="' + uid + '" aria-label="صورة التحويل">صورة</button>';
+  }
+
+  function paidList(monthKey) {
+    var pm = G.paidMap(monthKey);
+    var list = G.orderedMembers().filter(function (m) { return !!pm[m.id]; });
+    if (!list.length) return '';
+    var html = '<h3 class="sec-title">اللي دفعوا <span class="count">' + ar(list.length) + '</span></h3><ul class="rows">';
+    list.forEach(function (m) {
+      var p = pm[m.id];
+      var t = '';
+      if (p.paidAt && p.paidAt.toDate) {
+        var d = p.paidAt.toDate();
+        t = 'الساعة ' + ar(pad2s(d.getHours())) + ':' + ar(pad2s(d.getMinutes()));
+      }
+      html += '<li class="prow" data-paid="1" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
+        receiptBtn(monthKey, m.id, !!p.hasReceipt) +
+        '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
+        '<div class="p-sub">' + (p.hasReceipt ? 'رفع صورة التحويل' : 'من غير صورة') + (t ? ' · ' + t : '') + '</div></div>' +
+        '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--green)">' + money(G.amount()) + ' ج</div>' +
+        '</li>';
+    });
+    return html + '</ul>';
+  }
+  function pad2s(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function unpaidList(monthKey) {
+    var pm = G.paidMap(monthKey);
+    var list = G.orderedMembers().filter(function (m) { return !pm[m.id]; });
+    if (!list.length) return '';
+    var html = '<h3 class="sec-title">لسه ما دفعوش <span class="count">' + ar(list.length) + '</span></h3><ul class="rows">';
+    list.forEach(function (m) {
+      html += '<li class="prow" data-paid="0" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
+        '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
+        '<div class="p-sub">' + (G.memberMonth(m.id) ? 'دوره ' + ymName(G.memberMonth(m.id)) : '') + '</div></div>' +
+        '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--ink-3)">' + money(G.amount()) + ' ج</div>' +
+        '</li>';
+    });
+    return html + '</ul>';
+  }
+
+  function screenMonth() {
+    var html = topbar() + '<h2 class="page-title">الشهر ده</h2>' + banner() + busyLine();
+
+    if (!G.setupReady()) {
+      return html +
+        '<div class="card card--note"><b>خلّص إعداد الجمعية الأول.</b><br>' +
+        'حدد المبلغ الشهري وعدد الأعضاء وشهر البداية من تاب الإعداد، وبعدها الأعضاء يقدروا يدخلوا ويسجلوا الدفع.' +
+        '<div class="empty-cta"><button class="btn btn--small" data-act="tab" data-tab="setup">روح للإعداد</button></div></div>' +
+        codeCard() + sign();
+    }
+
+    var m = S.month;
+    var started = ymDiff(G.startKey(), m) >= 0;
+    var ended = ymDiff(G.lastKey(), m) > 0;
+
+    html += monthNav();
+    if (!started) {
+      return html + '<div class="card card--note"><b>الجمعية لسه ما بدأتش.</b><br>أول شهر ' +
+        ymLabel(G.startKey()) + ' وآخر شهر ' + ymLabel(G.lastKey()) + '.' +
+        '<div class="empty-cta"><button class="btn btn--small" data-act="goto-month" data-month="' + G.startKey() + '">افتح شهر البداية</button></div></div>' + sign();
+    }
+    if (ended) {
+      return html + '<div class="card card--note"><b>الجمعية دي خلصت.</b><br>آخر شهر كان ' +
+        ymLabel(G.lastKey()) + '.' +
+        '<div class="empty-cta"><button class="btn btn--small" data-act="goto-month" data-month="' + G.lastKey() + '">افتح آخر شهر</button></div></div>' + sign();
+    }
+
+    html += collectorCard(m) + myPayCard(m);
+    html += paidList(m);
+    html += unpaidList(m);
+    if (!G.orderedMembers().length) {
+      html += '<div class="card card--note">لسه مفيش أعضاء غيرك. ابعت كود الجمعية للي هيدخلوا.</div>';
+    }
+    return html + sign();
+  }
+
+  /* ================= شاشة: الأعضاء ================= */
+  function screenMembers() {
+    var html = topbar() + '<h2 class="page-title">الأعضاء</h2>' + banner() + busyLine();
+    var list = G.orderedMembers();
+
+    if (!G.setupReady()) {
+      return html + '<p class="lead">حدد المبلغ وعدد الأعضاء الأول عشان الأدوار تظبط.</p>' +
+        '<button class="btn" data-act="tab" data-tab="setup">روح للإعداد</button>' + sign();
+    }
+
+    html += '<p class="lead">' + ar(list.length) + ' من ' + ar(G.count()) + ' أعضاء.<br>' +
+      'كل واحد بيدفع ' + money(G.amount()) + ' ج في الشهر، وواحد بس بياخد القبض ' + money(G.amount() * G.count()) + ' ج.</p>';
+
+    if (!list.length) {
+      html += '<div class="card card--note"><b>لسه مفيش حد.</b><br>ابعت الكود وهما يدخلوا لوحدهم.</div>';
+    }
+
+    list.forEach(function (m, i) {
+      var mk = G.memberMonth(m.id);
+      var paidN = G.paidMonthsFor(m.id);
+      var pct = G.count() > 0 ? Math.min(100, Math.round((paidN / G.count()) * 100)) : 0;
+      html += '<button class="mcard" data-act="open-member" data-id="' + m.id + '">' +
+        '<div class="mcard-top"><span class="mcard-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</span>' +
+        '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
+        (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1)) + '</span></div>' +
+        '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(G.count()) + ' شهر</span>' +
+        '<span class="muted phone">' + esc(m.phone || '—') + '</span></div>' +
+        '<div class="bar" data-done="' + (paidN >= G.count() ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
+        '</button>';
+    });
+
+    html += '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="share-code">ابعت كود الجمعية</button>' +
+      '<button class="btn btn--ghost btn--small" data-act="order">ترتيب الشهور</button></div>';
+    return html + sign();
+  }
+
+  /* ================= شاشة: السجل ================= */
+  function screenHistory() {
+    var html = topbar() + '<h2 class="page-title">السجل</h2>' + banner() + busyLine();
+    if (!G.setupReady()) {
+      return html + '<p class="lead">السجل بيمتلي لما تحدد المبلغ وعدد الأعضاء وشهر البداية.</p>' +
+        '<button class="btn" data-act="tab" data-tab="setup">روح للإعداد</button>' + sign();
+    }
+    html += '<p class="lead">من ' + ymLabel(G.startKey()) + ' لحد ' + ymLabel(G.lastKey()) +
+      '، ' + ar(G.count()) + ' شهر. دوس على أي شهر تفتحه.</p><div class="hist">';
+
+    G.circleMonths().slice().reverse().forEach(function (key) {
+      var n = G.paidCount(key);
+      var sum = n * G.amount();
+      var list = G.orderedMembers();
+      html += '<button class="hrow-hist" data-act="goto-month" data-month="' + key + '"' +
+        (key === S.month ? ' data-now="1"' : '') + '>' +
+        '<div class="hrow-top"><span class="hrow-month">' + ymLabel(key) + '</span>' +
+        '<span class="hrow-sum">' + (n > 0
+          ? 'دفع <b>' + ar(n) + ' من ' + ar(list.length) + '</b> · ' + money(sum) + ' ج'
+          : 'لسه محدش دفع') + '</span></div>' +
+        '<div class="hrow-dots">' + list.map(function (m) {
+          var p = G.paidMap(key)[m.id];
+          return '<span class="dot" data-paid="' + (p ? 1 : 0) + '" title="' + esc(m.name) + '">' +
+            esc(m.name.charAt(0)) + '</span>';
+        }).join('') + '</div></button>';
+    });
+    return html + '</div>' + sign();
+  }
+
+  /* ================= شاشة: الإعداد ================= */
+  function screenSetup() {
+    var c = G.C();
+    var y = +G.startKey().slice(0, 4);
+    var thisYear = new Date().getFullYear();
+    var from = Math.min(y, thisYear - 1), to = Math.max(y, thisYear + 4), i;
+    var years = [];
+    for (i = from; i <= to; i++) years.push(i);
+    var m = G.me();
+
+    var html = topbar() + '<h2 class="page-title">الإعداد</h2>' + banner() + busyLine();
+    html += '<p class="lead">الأساسيات: المبلغ، عدد الأعضاء، وشهر البداية. الباقي بتحسبه لوحدها.</p>';
+
+    html += '<div class="card form">' +
+      '<div class="field"><label for="f-name">اسم الجمعية (اختياري)</label>' +
+      '<input class="inp inp--text" id="f-name" type="text" maxlength="40" placeholder="مثال: جمعية الشغل" value="' + esc(c.name || '') + '"></div>' +
+      '<div class="field"><label for="f-amount">المبلغ الشهري من كل عضو</label>' +
+      '<input class="inp" id="f-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (G.amount() ? money(G.amount()) : '') + '">' +
+      '<span class="hint">بالجنيه. القبض كله = المبلغ × عدد الأعضاء.</span></div>' +
+      '<div class="field"><label for="f-count">عدد الأعضاء</label>' +
+      '<input class="inp" id="f-count" type="text" inputmode="numeric" autocomplete="off" value="' + ar(G.count()) + '">' +
+      '<span class="hint">من ٢ لـ ' + ar(MAX_COUNT) + '. عدد الشهور = عدد الأعضاء.</span></div>' +
+      '<div class="field"><label for="f-month">شهر البداية</label>' +
+      '<div class="two"><select class="sel" id="f-month">' + MONTHS.map(function (nm, idx) {
+        return '<option value="' + idx + '"' + (idx === +G.startKey().slice(5, 7) - 1 ? ' selected' : '') + '>' + nm + '</option>';
+      }).join('') + '</select><select class="sel" id="f-year">' + years.map(function (yr) {
+        return '<option value="' + yr + '"' + (yr === y ? ' selected' : '') + '>' + ar(yr) + '</option>';
+      }).join('') + '</select></div></div>' +
+      '</div>';
+
+    html += codeCard();
+
+    // بياناتي
+    html += '<h3 class="sec-title">بياناتي</h3>' +
+      '<div class="card form">' +
+      '<div class="field"><label for="me-name">اسمي</label>' +
+      '<input class="inp inp--text" id="me-name" type="text" maxlength="30" value="' + esc(m ? m.name : '') + '"></div>' +
+      '<div class="field"><label for="me-phone">رقم انستاباي</label>' +
+      '<input class="inp inp--text phone" id="me-phone" type="text" inputmode="tel" maxlength="30" value="' + esc(m ? m.phone : '') + '">' +
+      '<span class="hint">بيظهر بشكل كبير في الشهر اللي بتقبض فيه.</span></div>' +
+      '<button class="btn btn--ghost btn--small" data-act="save-me">حفظ بياناتي</button>' +
+      '</div>';
+
+    html += '<div class="btn-row"><button class="btn btn--danger btn--small" data-act="leave">خروج من الجمعية</button></div>';
+    html += '<div class="card card--note" style="margin-top:14px">البيانات كلها على Firebase بتاعتك، وكل الأعضاء بيشوفوا نفس الحاجة في نفس اللحظة.</div>';
+    return html + sign();
+  }
+
+  /* ================= صفحات جوه التاب ================= */
+  function pageMember(id) {
+    var m = G.memberById(id);
+    if (!m) return screenMembers();
+    var mk = G.memberMonth(m.id);
+    var paidN = G.paidMonthsFor(m.id);
+    var total = G.amount() * G.count();
+    var paidAmt = paidN * G.amount();
+    var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
+      '<h2 class="page-title">' + esc(m.name) + '</h2>' + banner();
+
+    html += '<div class="card"><div class="mdet">' +
+      '<div class="mdet-row"><span>دفع لحد دلوقتي</span><b class="accent">' + money(paidAmt) + ' ج</b></div>' +
+      '<div class="mdet-row"><span>فاضل عليه</span><b class="' + (total - paidAmt > 0 ? 'warn' : 'good') + '">' +
+        (total - paidAmt > 0 ? money(total - paidAmt) + ' ج' : 'خلص') + '</b></div>' +
+      '<div class="mdet-row"><span>إجمالي عليه</span><b>' + money(total) + ' ج</b></div>' +
+      '<div class="mdet-row"><span>دوره</span><b>' + (mk ? ymLabel(mk) : '—') + '</b></div>' +
+      '<div class="mdet-row"><span>انستاباي</span><b class="phone">' + esc(m.phone || '—') + '</b></div>' +
+      '</div></div>';
+
+    html += '<h3 class="sec-title">الشهور</h3><div class="card card--flat"><div class="months" style="margin-top:0">' +
+      G.circleMonths().map(function (key) {
+        var p = G.paidMap(key)[m.id];
+        return '<span class="mon" data-paid="' + (p ? 1 : 0) + '" data-turn="' + (mk === key ? 1 : 0) + '">' +
+          (p ? '✓ ' : '') + ymName(key) + '</span>';
+      }).join('') + '</div></div>';
+
+    var recs = [];
+    Object.keys(G.paidMap()).forEach(function (k) {
+      var p = G.paidMap(k)[m.id];
+      if (p && p.hasReceipt) recs.push(k);
+    });
+    if (recs.length) {
+      html += '<h3 class="sec-title">صور التحويل</h3><div class="months">' +
+        recs.map(function (k) {
+          return '<button class="mon" data-act="receipt" data-month="' + k + '" data-uid="' + m.id + '">' +
+            ymName(k) + ' · شوف</button>';
+        }).join('') + '</div>';
+    }
+    return html + sign();
+  }
+
+  function pageOrder() {
+    var list = G.orderedMembers();
+    var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
+      '<h2 class="page-title">ترتيب الشهور</h2>' + banner() +
+      '<p class="lead">اللي فوق بيقبض أول شهر. حرّك أي حد فوق أو تحت، والترتيب بيتحفظ للكل.</p>' +
+      '<div class="card">';
+    list.forEach(function (m, i) {
+      var mk = ymAdd(G.startKey(), i);
+      html += '<div class="order-row">' +
+        '<span class="order-num">' + ar(i + 1) + '</span>' +
+        '<span class="order-name">' + esc(m.name) + '<span style="color:var(--ink-3);font-weight:400"> · ' + ymLabel(mk) + '</span></span>' +
+        '<button class="order-mv" data-act="move" data-id="' + m.id + '" data-dir="-1"' + (i === 0 ? ' disabled' : '') + ' aria-label="فوق">▲</button>' +
+        '<button class="order-mv" data-act="move" data-id="' + m.id + '" data-dir="1"' + (i === list.length - 1 ? ' disabled' : '') + ' aria-label="تحت">▼</button>' +
+        '</div>';
+    });
+    return html + '</div>' + sign();
+  }
+
+  function pageReceipt(url) {
+    return '<div class="backdrop" data-act="close-page-bg"><div class="sheet">' +
+      '<div class="sheet-head"><span class="sheet-title">صورة التحويل</span>' +
+      '<button class="sheet-x" data-act="close-page" aria-label="إغلاق">' +
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>' +
+      '<img class="sheet-img" src="' + esc(url) + '" alt="صورة التحويل">' +
+      '</div></div>';
+  }
+
+  function pageConfirm() {
+    var p = S.page;
+    return '<div class="backdrop"><div class="sheet">' +
+      '<div class="sheet-head"><span class="sheet-title">' + esc(p.title || 'متأكد؟') + '</span></div>' +
+      '<div style="font-size:13.5px;line-height:1.9;color:var(--ink-2)">' + esc(p.text || '') + '</div>' +
+      '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="confirm-no">لا</button>' +
+      '<button class="btn btn--danger btn--small" data-act="confirm-yes">' + esc(p.ok || 'آه') + '</button></div>' +
+      '</div></div>';
+  }
+
+  /* ================= الرسم ================= */
+  function screenHtml() {
+    if (!G.cfgReady()) return screenNotReady();
+    if (!S.booted) return '<div class="boot">لحظة…</div>';
+    if (!S.uid) return '<div class="boot">' + (S.err ? esc(S.err) : 'بندخل…') + '</div>';
+    if (!S.code || !S.circle) {
+      if (S.code && !S.circle && S.err) return screenJoin();
+      if (S.code && !S.circle) return '<div class="boot">بنجيب الجمعية…</div>';
+      return screenJoin();
+    }
+    if (S.page) {
+      if (S.page.type === 'member') return pageMember(S.page.id);
+      if (S.page.type === 'order') return pageOrder();
+      if (S.page.type === 'receipt') return pageReceipt(S.page.url);
+      if (S.page.type === 'loading') return '<div class="boot">بنجيب الصورة…</div>';
+      if (S.page.type === 'confirm') return pageConfirm();
+    }
+    if (S.tab === 'members') return screenMembers();
+    if (S.tab === 'history') return screenHistory();
+    if (S.tab === 'setup') return screenSetup();
+    return screenMonth();
+  }
+
+  function render() {
+    var a = document.activeElement, id = a && a.id, pos = null;
+    if (id && a.selectionStart != null) pos = a.selectionStart;
+    var sc = a && a.scrollTop;
+    var pageY = window.pageYOffset;
+
+    app.innerHTML = screenHtml() + (S.code && S.circle ? tabbar() : '');
+
+    if (id) {
+      var el = document.getElementById(id);
+      if (el && el.focus) {
+        try { el.focus(); if (pos != null && el.setSelectionRange) el.setSelectionRange(pos, pos); } catch (e) {}
+      }
+    }
+    if (pageY) window.scrollTo(0, pageY);
+    if (flash) window.setTimeout(function () { flash = ''; }, 2600);
+  }
+
+  G.setRender(render);
+
+  /* ================= الأحداث ================= */
+  function setErr(e) {
+    S.err = e ? (e.code === 'code-not-found' ? 'مفيش جمعية بالكود ده. راجع الكود تاني.' : G.friendlyMsg ? G.friendlyMsg(e) : (e.message || String(e))) : '';
+    render();
+  }
+
+  app.addEventListener('click', function (e) {
+    var el = e.target.closest ? e.target.closest('[data-act]') : null;
+    if (!el) return;
+    var act = el.getAttribute('data-act');
+
+    if (act === 'reload') { location.reload(); return; }
+    if (act === 'tab') { S.err = ''; G.setTab(el.getAttribute('data-tab')); return; }
+    if (act === 'mode') { S.joinMode = el.getAttribute('data-mode'); S.err = ''; render(); return; }
+    if (act === 'back') { S.page = null; S.err = ''; render(); return; }
+    if (act === 'close-page') { S.page = null; render(); return; }
+    if (act === 'close-page-bg') { if (e.target === el) { S.page = null; render(); } return; }
+
+    if (act === 'copy-code') {
+      copyText(S.code, function (ok) {
+        flash = ok ? 'اتنسخ الكود ' + S.code : 'مش قادر أنسخ، اكتبه بإيدك';
+        render();
+      });
+      return;
+    }
+    if (act === 'share-code') {
+      var txt = 'انضم لجمعية ' + (G.C().name || '') + ' على تطبيق جمعيتي. الكود: ' + S.code;
+      if (navigator.share) {
+        navigator.share({ text: txt }).catch(function () {});
+      } else {
+        copyText(txt, function (ok) { flash = ok ? 'اتنسخ الكلام، ابعته لأي حد' : 'مش قادر أنسخ'; render(); });
+      }
+      return;
+    }
+    if (act === 'copy-phone') {
+      copyText(el.getAttribute('data-phone'), function (ok) {
+        flash = ok ? 'اتنسخ رقم انستاباي' : 'مش قادر أنسخ';
+        render();
+      });
+      return;
+    }
+    if (act === 'join-submit') { doJoin(); return; }
+
+    if (act === 'prev') { S.month = ymAdd(S.month, -1); render(); return; }
+    if (act === 'next') { S.month = ymAdd(S.month, 1); render(); return; }
+    if (act === 'today') { S.month = todayKey(); render(); return; }
+    if (act === 'goto-month') { G.setMonth(el.getAttribute('data-month')); return; }
+
+    if (act === 'toggle-me') {
+      var paid = el.getAttribute('data-paid') === '1';
+      G.markPaid(S.month, !paid, function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+      });
+      return;
+    }
+    if (act === 'upload') {
+      G.pickImage(function (file) {
+        G.uploadReceipt(file, el.getAttribute('data-month'), function (err) {
+          if (err) { S.err = err.message || String(err); render(); }
+          else { flash = 'اترفعت صورة التحويل'; render(); }
+        });
+      });
+      return;
+    }
+    if (act === 'receipt') {
+      var rMonth = el.getAttribute('data-month'), rUid = el.getAttribute('data-uid');
+      S.page = { type: 'loading' }; render();
+      G.openReceipt(rMonth, rUid, function (err, url) {
+        if (err) { S.page = null; S.err = err.message || String(err); render(); return; }
+        S.page = { type: 'receipt', url: url }; render();
+      });
+      return;
+    }
+
+    if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; render(); return; }
+    if (act === 'order') { S.page = { type: 'order' }; render(); return; }
+
+    if (act === 'move') { moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
+
+    if (act === 'save-me') { doSaveMe(); return; }
+
+    if (act === 'leave') {
+      S.page = {
+        type: 'confirm', title: 'خروج من الجمعية',
+        text: 'هتتشال من أعضاء الجمعية على السيرفر، ومش هتشوف بياناتها تاني إلا لو دخلت بالكود من جديد.',
+        ok: 'اخرج'
+      };
+      pending = function () {
+        G.leaveCircle(function (err) { if (err) { S.err = err.message || String(err); render(); } });
+      };
+      render();
+      return;
+    }
+    if (act === 'confirm-yes') {
+      var fn = pending; pending = null; S.page = null;
+      if (fn) fn();
+      return;
+    }
+    if (act === 'confirm-no') { pending = null; S.page = null; render(); return; }
+  });
+
+  function doJoin() {
+    var nameEl = document.getElementById('j-name');
+    var phoneEl = document.getElementById('j-phone');
+    var codeEl = document.getElementById('j-code');
+    var name = (nameEl && nameEl.value || '').trim().replace(/\s+/g, ' ');
+    var phone = (phoneEl && phoneEl.value || '').trim();
+    var isCreate = S.joinMode === 'create';
+    var code = isCreate ? newCode() : normCode(codeEl && codeEl.value);
+
+    if (name.length < 2) { S.err = 'اكتب اسمك (حرفين على الأقل).'; render(); return; }
+    if (!phone) { S.err = 'اكتب رقم انستاباي اللي التحويل عليه.'; render(); return; }
+    if (!isCreate && code.length !== CODE_LEN) { S.err = 'الكود ' + ar(CODE_LEN) + ' حروف/أرقام.'; render(); return; }
+
+    S.err = '';
+    G.joinCircle(code, name, phone, isCreate, function (err) {
+      if (err) {
+        S.err = err.code === 'code-not-found' ? 'مفيش جمعية بالكود ده. راجع الكود تاني.'
+          : (err.code === 'permission-denied' ? 'مش مسموح. راجع الـ Rules في Firebase.'
+          : (err.message || String(err)));
+        render();
+        return;
+      }
+      S.month = todayKey();
+      flash = isCreate ? 'الجمعية اتعملت. الكود ' + code + ' — ابعته للأعضاء' : '';
+      render();
+    });
+  }
+
+  function doSaveMe() {
+    var n = document.getElementById('me-name');
+    var p = document.getElementById('me-phone');
+    var name = (n && n.value || '').trim().replace(/\s+/g, ' ');
+    var phone = (p && p.value || '').trim();
+    if (name.length < 2) { S.err = 'اكتب اسمك (حرفين على الأقل).'; render(); return; }
+    G.saveMe({ name: name, phone: phone }, function (err) {
+      if (err) { S.err = err.message || String(err); render(); }
+      else { S.err = ''; flash = 'اتحفظت بياناتك'; render(); }
+    });
+  }
+
+  function moveMember(id, dir) {
+    var list = G.orderedMembers().map(function (m) { return m.id; });
+    var i = list.indexOf(id), j = i + dir;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+    G.saveSettings({ order: list }, function (err) {
+      if (err) { S.err = err.message || String(err); render(); }
+    });
+  }
+
+  /* الإعدادات: بتتحفظ على change عشان ما نعيدش رسم الشاشة وانت بتكتب */
+  app.addEventListener('change', function (e) {
+    var id = e.target && e.target.id;
+    if (!id) return;
+    if (id === 'f-name') {
+      G.saveSettings({ name: e.target.value.trim() }, function (err) { if (err) { S.err = err.message; render(); } });
+      return;
+    }
+    if (id === 'f-amount') {
+      var amt = Math.max(0, Math.round(toNum(e.target.value)));
+      G.saveSettings({ amount: amt }, function (err) { if (err) { S.err = err.message; render(); } });
+      return;
+    }
+    if (id === 'f-count') {
+      var n = Math.round(toNum(e.target.value));
+      if (n < 2) n = 2;
+      if (n > MAX_COUNT) n = MAX_COUNT;
+      if (n < G.orderedMembers().length) {
+        n = G.orderedMembers().length;
+        e.target.value = ar(n);
+        S.err = 'مش أقل من عدد الأعضاء اللي دخلوا (' + ar(n) + ').';
+        render();
+        return;
+      }
+      S.err = '';
+      G.saveSettings({ count: n }, function (err) { if (err) { S.err = err.message; render(); } });
+      return;
+    }
+    if (id === 'f-month' || id === 'f-year') {
+      var ms = document.getElementById('f-month'), ys = document.getElementById('f-year');
+      if (!ms || !ys) return;
+      var key = ys.value + '-' + (String(+ms.value + 1).length < 2 ? '0' : '') + (+ms.value + 1);
+      G.saveSettings({ start: key }, function (err) { if (err) { S.err = err.message; render(); } });
+      return;
+    }
+  });
+
+  /* أول رسم */
+  render();
+})();

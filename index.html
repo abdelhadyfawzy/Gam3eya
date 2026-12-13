@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>جمعيتي</title>
+<meta name="description" content="جمعية شهرية: مين بيقبض الشهر ده، مين دفع، ومين لسه.">
+<meta name="theme-color" content="#F6EFDD" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0F1113" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="جمعيتي">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="application-name" content="جمعيتي">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="32x32" href="icon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
+<link rel="preload" href="Cairo-800.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="Tajawal-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app"><div class="boot">لحظة…</div></div>
+
+<!-- Firebase SDK، منسوخ جوه التطبيق نفسه: مفيش أي تحميل من الإنترنت -->
+<script src="firebase-app-compat.js"></script>
+<script src="firebase-auth-compat.js"></script>
+<script src="firebase-firestore-compat.js"></script>
+<!-- المفاتيح بتاعتك هنا -->
+<script src="firebase-config.js"></script>
+<script src="app.js"></script>
+
+<script>
+/* تسجيل الـ service worker للويب بس (GitHub Pages). التطبيق نفسه شغال من غيره،
+   وجوه الـ APK (Capacitor) بنسيبها مفتوحة عشان التحديثات توصل. */
+(function () {
+  if (!('serviceWorker' in navigator)) return;
+  if (window.Capacitor) return;                       // جوه APK: مفيش sw
+  if (location.protocol !== 'https:') return;         // لازم https
+  if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') return;
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('sw.js').catch(function () {});
+  });
+})();
+</script>
+</body>
+</html>

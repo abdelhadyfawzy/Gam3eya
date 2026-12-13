@@ -1,0 +1,7 @@
+/* ==========================================================================
+   جمعيتي — fonts.css — ٣ خطوط بس، كلها على الجهاز: Cairo 800 للعناوين،
+   Tajawal 400/700 للنص. مفيش أي خط من الإنترنت، عشان يفتح في الطيارة.
+   ========================================================================== */
+@font-face{font-family:'Cairo';src:url('Cairo-800.woff2') format('woff2');font-weight:800;font-display:swap}
+@font-face{font-family:'Tajawal';src:url('Tajawal-400.woff2') format('woff2');font-weight:400;font-display:swap}
+@font-face{font-family:'Tajawal';src:url('Tajawal-700.woff2') format('woff2');font-weight:700;font-display:swap}
