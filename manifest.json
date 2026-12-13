@@ -4,19 +4,42 @@
   "description": "جمعية شهرية: المبلغ، الأعضاء، مين دفع، مين لسه، والدور على مين.",
   "lang": "ar",
   "dir": "rtl",
-  "id": "./",
-  "start_url": "./",
-  "scope": "./",
+  "id": "/Gam3eya/",
+  "start_url": "/Gam3eya/",
+  "scope": "/Gam3eya/",
   "display": "standalone",
   "orientation": "portrait",
   "theme_color": "#F6EFDD",
   "background_color": "#F6EFDD",
-  "categories": ["finance", "productivity"],
+  "categories": [
+    "finance",
+    "productivity"
+  ],
   "prefer_related_applications": false,
   "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
   ]
 }
