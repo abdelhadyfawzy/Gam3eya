@@ -19,6 +19,13 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/circles/$(code)/members/$(request.auth.uid));
     }
 
+    // الأدمن هو اللي عمل الجمعية. بنقرا مستند الجمعية عشان نتأكد.
+    function isAdmin(code) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/circles/$(code)) &&
+        get(/databases/$(database)/documents/circles/$(code)).data.adminUid == request.auth.uid;
+    }
+
     function validCircle(d, code) {
       return d.code == code
         && d.name is string && d.name.size() <= 40
@@ -54,7 +61,8 @@ service cloud.firestore {
           && request.resource.data.name.size() <= 40
           && request.resource.data.phone is string
           && request.resource.data.phone.size() <= 40;
-        allow delete: if signedIn() && request.auth.uid == uid;
+        // العضو يقدر يخرج بنفسه، والأدمن يقدر يشيل أي عضو.
+        allow delete: if signedIn() && (request.auth.uid == uid || isAdmin(code));
       }
 
 

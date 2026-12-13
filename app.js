@@ -251,6 +251,7 @@
     var list = orderedMembers(), i = ymDiff(startKey(), monthKey);
     return (i >= 0 && i < list.length) ? list[i] : null;
   }
+  function isAdmin() { return !!(S.circle && S.circle.adminUid && S.circle.adminUid === S.uid); }
   function me() {
     var i;
     for (i = 0; i < S.members.length; i++) if (S.members[i].id === S.uid) return S.members[i];
@@ -299,6 +300,7 @@
           joinedAt: firebase.firestore.FieldValue.serverTimestamp()
         });
       }).then(function () {
+        rememberMe(name, phone);
         setBusy(false);
         S.month = todayKey();
         attach(code);
@@ -307,19 +309,35 @@
       return;
     }
 
-    // انضمام: نتأكد إن الجمعية موجودة الأول
+    // انضمام: نتأكد إن الجمعية موجودة، ولو العضو ده داخل قبل كده
+    // في نفس الجمعية من نفس الجهاز، بنفتحله الجمعية على طول من غير ما نكتب حاجة.
     setBusy(true);
     ref.get().then(function (snap) {
       if (!snap.exists) { var err = new Error('code-not-found'); err.code = 'code-not-found'; throw err; }
+      return ref.collection('members').doc(uid).get();
+    }).then(function (msnap) {
+      if (msnap && msnap.exists) return null; // عضو بالفعل: مفيش كتابة
       return ref.collection('members').doc(uid).set({
         uid: uid, name: name, phone: phone,
         joinedAt: firebase.firestore.FieldValue.serverTimestamp()
       });
     }).then(function () {
+      rememberMe(name, phone);
       setBusy(false);
       attach(code);
       if (cb) cb(null);
     }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  // آخر اسم ورقم استخدمهم الجهاز ده — عشان الدخول يبقى خبطة واحدة.
+  function rememberMe(name, phone) {
+    try { localStorage.setItem('g3-me', JSON.stringify({ name: name, phone: phone })); } catch (e) {}
+  }
+  function myLast() {
+    try {
+      var v = JSON.parse(localStorage.getItem('g3-me') || '{}');
+      return { name: v.name || '', phone: v.phone || '' };
+    } catch (e) { return { name: '', phone: '' }; }
   }
 
   function saveSettings(patch, cb) {
@@ -451,6 +469,18 @@
       }).catch(function (e) { done(e); });
   }
 
+  // شيل عضو: نفس المسار للاتنين — العضو بيشيل نفسه، أو الأدمن بيشيل حد.
+  function removeMember(uid, cb) {
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(uid).delete()
+      .then(function () {
+        setBusy(false);
+        if (uid === S.uid) { detach(); render(); }
+        if (cb) cb(null);
+      })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
   function leaveCircle(cb) {
     var uid = S.uid;
     setBusy(true);
@@ -465,14 +495,15 @@
     todayKey: todayKey, ymAdd: ymAdd, ymDiff: ymDiff, ymLabel: ymLabel, ymName: ymName,
     normCode: normCode, newCode: newCode, isNumericPhone: isNumericPhone, copyText: copyText,
     MONTHS: MONTHS, AR: AR, MAX_COUNT: MAX_COUNT, CODE_LEN: CODE_LEN, LS: LS,
-    cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach,
+    cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach, myLast: myLast,
     C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
     paidCount: paidCount, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
-    saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid,
-    pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt, leaveCircle: leaveCircle,
+    saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid, isAdmin: isAdmin,
+    pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
+    removeMember: removeMember, leaveCircle: leaveCircle,
     setTab: function (t) { S.tab = t; S.page = null; S.err = ''; saveTab(); render(); },
     setMonth: function (m) { S.month = m; S.tab = 'month'; S.page = null; render(); }
   };
@@ -584,6 +615,7 @@
   /* ================= شاشة: الدخول / إنشاء جمعية ================= */
   function screenJoin() {
     var isCreate = S.joinMode === 'create';
+    var last = G.myLast();
     return '<div class="join-wrap">' +
       '<div class="join-logo"><img src="icon-192.png" alt=""></div>' +
       '<h1 class="join-title">جمعيتي</h1>' +
@@ -595,9 +627,9 @@
       '</div>' +
       '<div class="card form">' +
         '<div class="field"><label for="j-name">اسمك</label>' +
-        '<input class="inp inp--text" id="j-name" type="text" maxlength="30" placeholder="الاسم اللي الأعضاء يعرفوه" autocomplete="off"></div>' +
+        '<input class="inp inp--text" id="j-name" type="text" maxlength="30" placeholder="الاسم اللي الأعضاء يعرفوه" autocomplete="off" value="' + esc(last.name) + '"></div>' +
         '<div class="field"><label for="j-phone">رقم انستاباي بتاعك</label>' +
-        '<input class="inp inp--text phone" id="j-phone" type="text" inputmode="tel" maxlength="30" placeholder="01xxxxxxxxx أو اسم@instapay" autocomplete="off">' +
+        '<input class="inp inp--text phone" id="j-phone" type="text" inputmode="tel" maxlength="30" placeholder="01xxxxxxxxx أو اسم@instapay" autocomplete="off" value="' + esc(last.phone) + '">' +
         '<span class="hint">ده الرقم اللي الأعضاء هيحوّلوا عليه في شهرك.</span></div>' +
         (isCreate ? '' :
           '<div class="field"><label for="j-code">كود الجمعية</label>' +
@@ -778,18 +810,24 @@
       html += '<div class="card card--note"><b>لسه مفيش حد.</b><br>ابعت الكود وهما يدخلوا لوحدهم.</div>';
     }
 
+    var admin = G.isAdmin();
     list.forEach(function (m, i) {
       var mk = G.memberMonth(m.id);
       var paidN = G.paidMonthsFor(m.id);
       var pct = G.count() > 0 ? Math.min(100, Math.round((paidN / G.count()) * 100)) : 0;
-      html += '<button class="mcard" data-act="open-member" data-id="' + m.id + '">' +
-        '<div class="mcard-top"><span class="mcard-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</span>' +
+      var mine = m.id === S.uid;
+      // div مش button، عشان جواه زرار الإزالة (زرار جوه زرار مش صح)
+      html += '<div class="mcard" data-act="open-member" data-id="' + m.id + '">' +
+        '<div class="mcard-top"><span class="mcard-name">' + esc(m.name) + (mine ? ' (انت)' : '') + '</span>' +
         '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
         (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1)) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(G.count()) + ' شهر</span>' +
         '<span class="muted phone">' + esc(m.phone || '—') + '</span></div>' +
         '<div class="bar" data-done="' + (paidN >= G.count() ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
-        '</button>';
+        (mine
+          ? '<button class="mcard-x" data-act="remove-me">اخرج من الجمعية</button>'
+          : (admin ? '<button class="mcard-x" data-act="remove-member" data-id="' + m.id + '" data-name="' + esc(m.name) + '">شيله من الجمعية</button>' : '')) +
+        '</div>';
     });
 
     html += '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="share-code">ابعت كود الجمعية</button>' +
@@ -1077,6 +1115,32 @@
 
     if (act === 'save-me') { doSaveMe(); return; }
 
+    if (act === 'remove-member') {
+      var rmName = el.getAttribute('data-name') || '';
+      var rmId = el.getAttribute('data-id');
+      S.page = {
+        type: 'confirm', title: 'شيل ' + rmName,
+        text: 'هيخرج من الجمعية ومش هيظهر في اللستة. دفعاته وصوره القديمة بتفضل في السجل زي ما هي.',
+        ok: 'شيله'
+      };
+      pending = function () {
+        G.removeMember(rmId, function (err) { if (err) { S.err = err.message || String(err); render(); } });
+      };
+      render();
+      return;
+    }
+    if (act === 'remove-me') {
+      S.page = {
+        type: 'confirm', title: 'خروج من الجمعية',
+        text: 'هتخرج من الجمعية ومش هتظهر في اللستة. لو حبيت ترجع، ادخل بالكود تاني.',
+        ok: 'اخرج'
+      };
+      pending = function () {
+        G.removeMember(S.uid, function (err) { if (err) { S.err = err.message || String(err); render(); } });
+      };
+      render();
+      return;
+    }
     if (act === 'leave') {
       S.page = {
         type: 'confirm', title: 'خروج من الجمعية',
