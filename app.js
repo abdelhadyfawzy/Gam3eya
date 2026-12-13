@@ -20,7 +20,7 @@
   var MAX_COUNT = 30;
   var CODE_LEN = 6;
   var CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // من غير I/O/0/1
-  var LS = { code: 'g3-circle-v1', tab: 'g3-tab-v1' };
+  var LS = { code: 'g3-circle-v1', tab: 'g3-tab-v1', list: 'g3-circles-v1', last: 'g3-last-v1' };
 
   /* ================= ٢. أدوات ================= */
   function ar(v) { return String(v).replace(/[0-9]/g, function (d) { return AR.charAt(+d); }); }
@@ -101,6 +101,7 @@
     busy: false,
     err: '',
     conn: 'ok',       // ok | off
+    note: '',         // ملاحظة هادية تحت (زي: شيلنا جمعية من الليستة)
     ready: false,     // Firebase مظبوط
     booted: false
   };
@@ -129,7 +130,8 @@
           S.uid = u.uid; S.booted = true;
           var saved = null;
           try { saved = localStorage.getItem(LS.code); } catch (e) {}
-          if (saved) attach(normCode(saved)); else render();
+          if (saved) { attach(normCode(saved)); return; }
+          pruneSavedOnce();
         } else {
           auth.signInAnonymously().catch(function (e) {
             S.booted = true; S.err = friendly(e); render();
@@ -175,6 +177,7 @@
         return;
       }
       S.circle = snap.data();
+      saveCircle(code, S.circle.name || '', S.circle.adminUid === S.uid);
       if (!S.month) S.month = todayKey();
       render();
     }, function (e) {
@@ -200,6 +203,20 @@
       S.payments = map;
       render();
     }, function (e) { S.conn = 'off'; S.err = friendly(e); render(); }));
+  }
+
+  // بننضّف ليستة الجمعيات مرة واحدة في كل فتحة، وبنقول بهدوء إيه اللي اتشال.
+  var pruned = false;
+  function pruneSavedOnce() {
+    if (pruned) return;
+    pruned = true;
+    if (!savedList().length) { render(); return; }
+    pruneList(function (gone) {
+      if (gone && gone.length) {
+        S.note = 'شيلنا ' + ar(gone.length) + ' جمعية من الليستة لأنها مش موجودة أو مش انت عضو فيها.';
+      }
+      render();
+    });
   }
 
   function detach(keepCode) {
@@ -301,6 +318,7 @@
         });
       }).then(function () {
         rememberMe(name, phone);
+        saveCircle(code, '', true);
         setBusy(false);
         S.month = todayKey();
         attach(code);
@@ -323,10 +341,37 @@
       });
     }).then(function () {
       rememberMe(name, phone);
+      saveCircle(code, '', false);
       setBusy(false);
       attach(code);
       if (cb) cb(null);
     }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  /* جمعياتي: ليستة على الجهاز بس — الكود والاسم وهل هو الأدمن.
+     مش إذن دخول: كل فتحة بتمر على نفس القراءة من Firestore، ولو الجمعية
+     اتشالت أو هو مش عضو، بنشيلها من الليستة ونقول السبب بهدوء. */
+  function savedList() {
+    try {
+      var v = JSON.parse(localStorage.getItem(LS.list) || '[]');
+      return Object.prototype.toString.call(v) === '[object Array]' ? v : [];
+    } catch (e) { return []; }
+  }
+  function writeList(arr) {
+    try { localStorage.setItem(LS.list, JSON.stringify(arr)); } catch (e) {}
+  }
+  function saveCircle(code, name, admin) {
+    if (!code) return;
+    var arr = savedList().filter(function (x) { return x.code !== code; });
+    arr.unshift({ code: code, name: name || '', admin: !!admin, at: Date.now() });
+    writeList(arr.slice(0, 12));
+    try { localStorage.setItem(LS.last, code); } catch (e) {}
+  }
+  function dropCircle(code) {
+    writeList(savedList().filter(function (x) { return x.code !== code; }));
+  }
+  function lastOpened() {
+    try { return localStorage.getItem(LS.last) || ''; } catch (e) { return ''; }
   }
 
   // آخر اسم ورقم استخدمهم الجهاز ده — عشان الدخول يبقى خبطة واحدة.
@@ -338,6 +383,51 @@
       var v = JSON.parse(localStorage.getItem('g3-me') || '{}');
       return { name: v.name || '', phone: v.phone || '' };
     } catch (e) { return { name: '', phone: '' }; }
+  }
+
+  /* فتح جمعية من الليستة. مش بنفتح على الأعمى: بنقرا الجمعية ومستند
+     العضوية بتاعه، ولو أي واحد مش موجود بنشيلها من الليستة ونقول السبب. */
+  function openSaved(code, cb) {
+    setBusy(true);
+    var ref = db.collection('circles').doc(code);
+    ref.get().then(function (cs) {
+      if (!cs.exists) { var e1 = new Error('الجمعية دي مش موجودة خلاص.'); e1.code = 'gone'; throw e1; }
+      return ref.collection('members').doc(S.uid).get().then(function (ms) {
+        if (!ms.exists) { var e2 = new Error('مش انت عضو في الجمعية دي.'); e2.code = 'gone'; throw e2; }
+        return cs.data();
+      });
+    }).then(function (data) {
+      setBusy(false);
+      saveCircle(code, data.name || '', data.adminUid === S.uid);
+      S.month = todayKey();
+      attach(code);
+      if (cb) cb(null);
+    }).catch(function (e) {
+      setBusy(false);
+      if (e.code === 'gone') dropCircle(code);
+      if (cb) cb(e);
+    });
+  }
+
+  // تنضيف الليستة عند الفتح: أي جمعية مش موجودة أو مش عضو فيها بتتشال.
+  function pruneList(cb) {
+    var arr = savedList();
+    if (!arr.length) { if (cb) cb([]); return; }
+    var gone = [];
+    var i = 0;
+    function step() {
+      if (i >= arr.length) { if (cb) cb(gone); return; }
+      var code = arr[i++].code;
+      var ref = db.collection('circles').doc(code);
+      ref.get().then(function (cs) {
+        if (!cs.exists) { dropCircle(code); gone.push(code); step(); return; }
+        return ref.collection('members').doc(S.uid).get().then(function (ms) {
+          if (!ms.exists) { dropCircle(code); gone.push(code); }
+          step();
+        }).catch(function () { step(); });
+      }).catch(function () { step(); });
+    }
+    step();
   }
 
   function saveSettings(patch, cb) {
@@ -532,6 +622,7 @@
     normCode: normCode, newCode: newCode, isNumericPhone: isNumericPhone, copyText: copyText,
     MONTHS: MONTHS, AR: AR, MAX_COUNT: MAX_COUNT, CODE_LEN: CODE_LEN, LS: LS,
     cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach, myLast: myLast,
+    savedList: savedList, saveCircle: saveCircle, dropCircle: dropCircle, lastOpened: lastOpened,
     C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
@@ -540,6 +631,7 @@
     saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
+    openSaved: openSaved, pruneList: pruneList,
     setTab: function (t) { S.tab = t; S.page = null; S.err = ''; S._top = true; saveTab(); render(); },
     setMonth: function (m) { S.month = m; S.tab = 'month'; S.page = null; S._top = true; render(); }
   };
@@ -652,11 +744,26 @@
   function screenJoin() {
     var isCreate = S.joinMode === 'create';
     var last = G.myLast();
+    var mine = G.savedList();
+    var lastCode = G.lastOpened();
+    var listHtml = '';
+    if (mine.length) {
+      listHtml = '<h3 class="sec-title">جمعياتي <span class="count">' + ar(mine.length) + '</span></h3><div class="clist">' +
+        mine.map(function (c) {
+          return '<button class="ccard" data-act="open-circle" data-code="' + esc(c.code) + '">' +
+            '<div class="ccard-top"><span class="ccard-name">' + esc(c.name || 'جمعية بدون اسم') + '</span>' +
+            '<span class="ccard-code">' + esc(c.code) + '</span></div>' +
+            '<div class="ccard-sub">' + (c.admin ? 'انت الأدمن' : 'عضو') +
+            (c.code === lastCode ? ' · آخر واحدة فتحتها' : '') + '</div></button>';
+        }).join('') + '</div>';
+    }
     return '<div class="join-wrap">' +
       '<div class="join-logo"><img src="icon-192.png" alt=""></div>' +
       '<h1 class="join-title">جمعيتي</h1>' +
       '<p class="join-sub">جمعية شهرية: مين بيقبض الشهر ده، مين دفع، ومين لسه.</p>' +
       banner() + busyLine() +
+      listHtml +
+      '<h3 class="sec-title">' + (mine.length ? 'جمعية تانية' : 'ابدأ') + '</h3>' +
       '<div class="seg">' +
         '<button data-act="mode" data-mode="join" aria-selected="' + (!isCreate) + '">عندي كود</button>' +
         '<button data-act="mode" data-mode="create" aria-selected="' + (isCreate) + '">جمعية جديدة</button>' +
@@ -1091,6 +1198,14 @@
     if (act === 'reload') { location.reload(); return; }
     if (act === 'tab') { S.err = ''; G.setTab(el.getAttribute('data-tab')); return; }
     if (act === 'mode') { S.joinMode = el.getAttribute('data-mode'); S.err = ''; render(); return; }
+    if (act === 'open-circle') {
+      var oc = el.getAttribute('data-code');
+      S.err = '';
+      G.openSaved(oc, function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+      });
+      return;
+    }
     if (act === 'back') { S.page = null; S.err = ''; render(); return; }
     if (act === 'close-page') { S.page = null; render(); return; }
     if (act === 'close-page-bg') { if (e.target === el) { S.page = null; render(); } return; }
