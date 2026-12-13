@@ -53,7 +53,10 @@ service cloud.firestore {
       allow delete: if signedIn() && resource.data.adminUid == request.auth.uid;
 
       match /members/{uid} {
-        allow get, list: if signedIn();
+        // الأعضاء بس. الاستثناء الوحيد: أي حد داخل يقدر يقرا مستنده هو،
+        // عشان التطبيق يعرف إذا كان عضو بالفعل قبل ما ينضم.
+        allow get: if signedIn() && (isMember(code) || request.auth.uid == uid);
+        allow list: if isMember(code);
         allow create, update: if signedIn()
           && request.auth.uid == uid
           && request.resource.data.uid == uid
@@ -70,7 +73,7 @@ service cloud.firestore {
       // صور التحويل: مستند لكل صورة، مقفول على صاحبه.
       // القراءة بالسكوت (get) للسجانين بس، ومفيش list عشان محدش يسحب صور الجمعية كلها.
       match /receipts/{rid} {
-        allow get: if signedIn();
+        allow get: if isMember(code);
         allow list: if false;
         allow create, update: if signedIn()
           && request.resource.data.uid == request.auth.uid
@@ -84,7 +87,7 @@ service cloud.firestore {
       }
 
       match /payments/{pid} {
-        allow get, list: if signedIn();
+        allow get, list: if isMember(code);
         allow create: if signedIn()
           && request.resource.data.uid == request.auth.uid
           && request.resource.data.month is string
