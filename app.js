@@ -540,8 +540,8 @@
     saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
-    setTab: function (t) { S.tab = t; S.page = null; S.err = ''; saveTab(); render(); },
-    setMonth: function (m) { S.month = m; S.tab = 'month'; S.page = null; render(); }
+    setTab: function (t) { S.tab = t; S.page = null; S.err = ''; S._top = true; saveTab(); render(); },
+    setMonth: function (m) { S.month = m; S.tab = 'month'; S.page = null; S._top = true; render(); }
   };
 
   /* ================= ٨. الحفظ المحلي للتاب ================= */
@@ -1070,7 +1070,8 @@
         try { el.focus(); if (pos != null && el.setSelectionRange) el.setSelectionRange(pos, pos); } catch (e) {}
       }
     }
-    if (pageY) window.scrollTo(0, pageY);
+    if (S._top) { window.scrollTo(0, 0); S._top = false; }
+    else if (pageY) window.scrollTo(0, pageY);
     if (flash) window.setTimeout(function () { flash = ''; }, 2600);
   }
 
@@ -1150,7 +1151,7 @@
       return;
     }
 
-    if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; render(); return; }
+    if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; S._top = true; render(); return; }
     if (act === 'order') { S.page = { type: 'order' }; render(); return; }
 
     if (act === 'move') { moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
