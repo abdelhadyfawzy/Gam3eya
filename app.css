@@ -334,6 +334,19 @@ a { color: var(--accent); }
 .p-sub { font-size: 11.5px; color: var(--ink-3); line-height: 1.5; }
 .prow[data-me="1"] { background: var(--accent-soft); border-radius: var(--r-sm); padding-inline: 9px; margin-inline: -9px; }
 .prow[data-paid="1"] .p-name { color: var(--ink-3); }
+.prow--exempt { opacity: 0.62; }
+.tag {
+  display: inline-block;
+  font-family: var(--font-head);
+  font-weight: 800;
+  font-size: 10.5px;
+  line-height: 1.6;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  color: var(--ink-3);
+  vertical-align: 1px;
+}
 
 /* صورة التحويل */
 .receipt {
@@ -454,6 +467,7 @@ a { color: var(--accent); }
   background: transparent;
 }
 .dot[data-paid="1"] { border: 1.5px solid var(--green); background: var(--green); color: #fff; }
+.dot[data-paid="x"] { border-style: dashed; color: var(--ink-3); opacity: 0.7; }
 .hrow-hist[data-now="1"] .hrow-month { color: var(--accent); }
 
 /* ---------- ١٢. الفورم ---------- */
@@ -693,6 +707,7 @@ a { color: var(--accent); }
 }
 .mon[data-paid="1"] { border-color: var(--green); background: var(--green-soft); color: var(--green); }
 .mon[data-turn="1"] { border-color: var(--accent); }
+.mon[data-paid="x"] { border-style: dashed; opacity: 0.72; }
 
 .phone { direction: ltr; unicode-bidi: isolate; font-variant-numeric: tabular-nums; display: inline-block; }
 .mdet a { color: inherit; text-decoration: none; border-bottom: 1.5px solid var(--line-strong); }

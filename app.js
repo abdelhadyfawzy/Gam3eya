@@ -275,11 +275,25 @@
     return null;
   }
   function paidMap(monthKey) { return S.payments[monthKey] || {}; }
-  function paidCount(monthKey) { return Object.keys(paidMap(monthKey)).filter(function (id) { return !!memberById(id); }).length; }
+  // صاحب الدور في الشهر مايدفعش. بس لو عنده دفعة متسجلة للشهر ده (بيانات قديمة)
+  // بنعتبره دافع عادي، عشان الأرقام تفضل مطابقة للدفعات اللي فعلاً متسجلة.
+  function exemptId(monthKey) {
+    var c = collectorOf(monthKey);
+    return (c && !paidMap(monthKey)[c.id]) ? c.id : '';
+  }
+  function payersCount(monthKey) { return Math.max(0, count() - (exemptId(monthKey) ? 1 : 0)); }
+  function paidCount(monthKey) {
+    var ex = exemptId(monthKey);
+    return Object.keys(paidMap(monthKey)).filter(function (id) { return !!memberById(id) && id !== ex; }).length;
+  }
   function memberById(id) {
     var i;
     for (i = 0; i < S.members.length; i++) if (S.members[i].id === id) return S.members[i];
     return null;
+  }
+  // الشهور اللي المفروض العضو يدفع فيها (شهر دوره مش منهم)
+  function owedMonthsFor(id) {
+    return circleMonths().filter(function (k) { return exemptId(k) !== id; }).length;
   }
   function paidMonthsFor(id) {
     var n = 0;
@@ -626,7 +640,8 @@
     C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
-    paidCount: paidCount, memberById: memberById, paidMonthsFor: paidMonthsFor,
+    paidCount: paidCount, exemptId: exemptId, payersCount: payersCount,
+    owedMonthsFor: owedMonthsFor, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
     saveSettings: saveSettings, saveMe: saveMe, markPaid: markPaid, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
@@ -803,11 +818,11 @@
   function collectorCard(monthKey) {
     var c = G.C();
     var col = G.collectorOf(monthKey);
-    var pot = G.amount() * G.count();
+    var pot = G.amount() * G.payersCount(monthKey);
     var got = G.paidCount(monthKey) * G.amount();
     var left = Math.max(0, pot - got);
     var pct = pot > 0 ? Math.min(100, Math.round((got / pot) * 100)) : 0;
-    var allPaid = G.paidCount(monthKey) >= G.count();
+    var allPaid = G.payersCount(monthKey) > 0 && G.paidCount(monthKey) >= G.payersCount(monthKey);
 
     var html = '<section class="card card--hero">' +
       '<div class="collect-label"><span>بيقبض الشهر ده</span>' +
@@ -832,7 +847,8 @@
       '<div class="hrow"><span>الباقي</span><b class="' + (left > 0 ? 'warn' : 'good') + '">' + (left > 0 ? money(left) + ' ج' : 'خلص') + '</b></div>' +
       '</div>' +
       '<div class="bar" data-done="' + (allPaid ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
-      '<div class="bar-note"><span>دفع <b>' + ar(G.paidCount(monthKey)) + ' من ' + ar(G.count()) + '</b></span>' +
+      '<div class="bar-note"><span>دفع <b>' + ar(G.paidCount(monthKey)) + ' من ' + ar(G.payersCount(monthKey)) + '</b>' +
+      (G.exemptId(monthKey) ? ' · بدون صاحب الدور' : '') + '</span>' +
       '<span><b>' + ar(pct) + '%</b></span></div>' +
       '</section>';
     return html;
@@ -841,6 +857,10 @@
   function myPayCard(monthKey) {
     var m = G.me();
     if (!m) return '';
+    if (G.exemptId(monthKey) === S.uid) {
+      return '<div class="card card--note"><b>انت صاحب الدور الشهر ده.</b><br>' +
+        'مش مطلوب منك دفع، والباقيين بيحوّلوا ليك.</div>';
+    }
     var pay = G.paidMap(monthKey)[S.uid];
     var paid = !!pay;
     return '<div class="card">' +
@@ -888,7 +908,8 @@
 
   function unpaidList(monthKey) {
     var pm = G.paidMap(monthKey);
-    var list = G.orderedMembers().filter(function (m) { return !pm[m.id]; });
+    var ex = G.exemptId(monthKey);
+    var list = G.orderedMembers().filter(function (m) { return !pm[m.id] && m.id !== ex; });
     if (!list.length) return '';
     var html = '<h3 class="sec-title">لسه ما دفعوش <span class="count">' + ar(list.length) + '</span></h3><ul class="rows">';
     list.forEach(function (m) {
@@ -899,6 +920,20 @@
         '</li>';
     });
     return html + '</ul>';
+  }
+
+  function exemptRow(monthKey) {
+    var ex = G.exemptId(monthKey);
+    if (!ex) return '';
+    var m = G.memberById(ex);
+    if (!m) return '';
+    return '<h3 class="sec-title">صاحب الدور</h3><ul class="rows">' +
+      '<li class="prow prow--exempt" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
+      '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') +
+      ' <span class="tag">مش بيدفع</span></div>' +
+      '<div class="p-sub">بيقبض الشهر ده</div></div>' +
+      '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--ink-3)">معفي</div>' +
+      '</li></ul>';
   }
 
   function screenMonth() {
@@ -931,6 +966,7 @@
     html += collectorCard(m) + myPayCard(m);
     html += paidList(m);
     html += unpaidList(m);
+    html += exemptRow(m);
     if (!G.orderedMembers().length) {
       html += '<div class="card card--note">لسه مفيش أعضاء غيرك. ابعت كود الجمعية للي هيدخلوا.</div>';
     }
@@ -948,7 +984,8 @@
     }
 
     html += '<p class="lead">' + ar(list.length) + ' من ' + ar(G.count()) + ' أعضاء.<br>' +
-      'كل واحد بيدفع ' + money(G.amount()) + ' ج في الشهر، وواحد بس بياخد القبض ' + money(G.amount() * G.count()) + ' ج.</p>';
+      'كل واحد بيدفع ' + money(G.amount()) + ' ج في الشهر، وفي شهره هو مايدفعش وياخد القبض ' +
+      money(G.amount() * Math.max(0, G.count() - 1)) + ' ج.</p>';
 
     if (!list.length) {
       html += '<div class="card card--note"><b>لسه مفيش حد.</b><br>ابعت الكود وهما يدخلوا لوحدهم.</div>';
@@ -958,16 +995,17 @@
     list.forEach(function (m, i) {
       var mk = G.memberMonth(m.id);
       var paidN = G.paidMonthsFor(m.id);
-      var pct = G.count() > 0 ? Math.min(100, Math.round((paidN / G.count()) * 100)) : 0;
+      var owed = G.owedMonthsFor(m.id);
+      var pct = owed > 0 ? Math.min(100, Math.round((paidN / owed) * 100)) : 0;
       var mine = m.id === S.uid;
       // div مش button، عشان جواه زرار الإزالة (زرار جوه زرار مش صح)
       html += '<div class="mcard" data-act="open-member" data-id="' + m.id + '">' +
         '<div class="mcard-top"><span class="mcard-name">' + esc(m.name) + (mine ? ' (انت)' : '') + '</span>' +
         '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
-        (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1)) + '</span></div>' +
-        '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(G.count()) + ' شهر</span>' +
+        (mk === S.month ? 'بيقبض الشهر ده' : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1))) + '</span></div>' +
+        '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(m.phone || '—') + '</span></div>' +
-        '<div class="bar" data-done="' + (paidN >= G.count() ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
+        '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
         (mine
           ? '<button class="mcard-x" data-act="remove-me">اخرج من الجمعية</button>'
           : (admin ? '<button class="mcard-x" data-act="remove-member" data-id="' + m.id + '" data-name="' + esc(m.name) + '">شيله من الجمعية</button>' : '')) +
@@ -997,11 +1035,12 @@
         (key === S.month ? ' data-now="1"' : '') + '>' +
         '<div class="hrow-top"><span class="hrow-month">' + ymLabel(key) + '</span>' +
         '<span class="hrow-sum">' + (n > 0
-          ? 'دفع <b>' + ar(n) + ' من ' + ar(list.length) + '</b> · ' + money(sum) + ' ج'
+          ? 'دفع <b>' + ar(n) + ' من ' + ar(G.payersCount(key)) + '</b> · ' + money(sum) + ' ج'
           : 'لسه محدش دفع') + '</span></div>' +
         '<div class="hrow-dots">' + list.map(function (m) {
           var p = G.paidMap(key)[m.id];
-          return '<span class="dot" data-paid="' + (p ? 1 : 0) + '" title="' + esc(m.name) + '">' +
+          var ex = G.exemptId(key) === m.id;
+          return '<span class="dot" data-paid="' + (ex ? 'x' : (p ? 1 : 0)) + '" title="' + esc(m.name) + (ex ? ' · صاحب الدور' : '') + '">' +
             esc(m.name.charAt(0)) + '</span>';
         }).join('') + '</div></button>';
     });
@@ -1026,7 +1065,7 @@
       '<input class="inp inp--text" id="f-name" type="text" maxlength="40" placeholder="مثال: جمعية الشغل" value="' + esc(c.name || '') + '"></div>' +
       '<div class="field"><label for="f-amount">المبلغ الشهري من كل عضو</label>' +
       '<input class="inp" id="f-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (G.amount() ? money(G.amount()) : '') + '">' +
-      '<span class="hint">بالجنيه. القبض كله = المبلغ × عدد الأعضاء.</span></div>' +
+      '<span class="hint">بالجنيه. صاحب الدور مايدفعش في شهره، فالقبض = المبلغ × (عدد الأعضاء − ١).</span></div>' +
       '<div class="field"><label for="f-count">عدد الأعضاء</label>' +
       '<input class="inp" id="f-count" type="text" inputmode="numeric" autocomplete="off" value="' + ar(G.count()) + '">' +
       '<span class="hint">من ٢ لـ ' + ar(MAX_COUNT) + '. عدد الشهور = عدد الأعضاء.</span></div>' +
@@ -1068,7 +1107,7 @@
     if (!m) return screenMembers();
     var mk = G.memberMonth(m.id);
     var paidN = G.paidMonthsFor(m.id);
-    var total = G.amount() * G.count();
+    var total = G.amount() * G.owedMonthsFor(m.id);
     var paidAmt = paidN * G.amount();
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
       '<h2 class="page-title">' + esc(m.name) + '</h2>' + banner();
@@ -1085,8 +1124,9 @@
     html += '<h3 class="sec-title">الشهور</h3><div class="card card--flat"><div class="months" style="margin-top:0">' +
       G.circleMonths().map(function (key) {
         var p = G.paidMap(key)[m.id];
-        return '<span class="mon" data-paid="' + (p ? 1 : 0) + '" data-turn="' + (mk === key ? 1 : 0) + '">' +
-          (p ? '✓ ' : '') + ymName(key) + '</span>';
+        var ex = G.exemptId(key) === m.id;
+        return '<span class="mon" data-paid="' + (ex ? 'x' : (p ? 1 : 0)) + '" data-turn="' + (mk === key ? 1 : 0) + '">' +
+          (p ? '✓ ' : '') + ymName(key) + (ex ? ' · صاحب الدور' : '') + '</span>';
       }).join('') + '</div></div>';
 
     var recs = [];
