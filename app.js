@@ -761,6 +761,7 @@
       '<div class="join-logo"><img src="icon-192.png" alt=""></div>' +
       '<h1 class="join-title">جمعيتي</h1>' +
       '<p class="join-sub">جمعية شهرية: مين بيقبض الشهر ده، مين دفع، ومين لسه.</p>' +
+      '<div class="welcome">' + (last.name ? 'أهلاً ' + esc(last.name.split(' ')[0]) : 'أهلاً بيك') + '</div>' +
       banner() + busyLine() +
       listHtml +
       '<h3 class="sec-title">' + (mine.length ? 'جمعية تانية' : 'ابدأ') + '</h3>' +

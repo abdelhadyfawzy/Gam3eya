@@ -553,7 +553,14 @@ a { color: var(--accent); }
   text-align: center;
   margin: 0 0 4px;
 }
-.join-sub { text-align: center; font-size: 13px; color: var(--ink-2); margin: 0 0 20px; line-height: 1.8; }
+.join-sub { text-align: center; font-size: 13px; color: var(--ink-2); margin: 0 0 6px; line-height: 1.8; }
+.welcome {
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 0 0 16px;
+}
 .clist { display: flex; flex-direction: column; gap: 10px; margin-bottom: 6px; }
 .ccard {
   display: block;
