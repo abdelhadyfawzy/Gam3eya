@@ -592,17 +592,30 @@
   function deleteCircle(cb) {
     var ref = db.collection('circles').doc(S.code);
     setBusy(true);
-    var groups = ['members', 'payments', 'receipts'];
-    var docs = [];
-    var chain = Promise.resolve();
-    groups.forEach(function (g) {
-      chain = chain.then(function () {
-        return ref.collection(g).get().then(function (q) {
-          q.docs.forEach(function (d) { docs.push(d.ref); });
+    var docs = [];        // مستندات موجودة فعلاً: بتتمسح في باتشات
+    var pics = [];        // صور التحويل: بتتمسح بالمسار، واحدة واحدة
+    var seen = {}, memberIds = [], removed = 0;
+
+    ref.collection('members').get().then(function (q) {
+      q.docs.forEach(function (d) { docs.push(d.ref); memberIds.push(d.id); });
+      return ref.collection('payments').get();
+    }).then(function (q) {
+      q.docs.forEach(function (d) {
+        docs.push(d.ref);
+        var v = d.data() || {};
+        // اسم مستند الصورة هو نفسه اسم مستند الدفعة (شهر__uid)
+        if (v.hasReceipt && !seen[d.id]) { seen[d.id] = true; pics.push(ref.collection('receipts').doc(d.id)); }
+      });
+      // صورة ممكن تفضل بعد ما صاحبها يلغي الدفعة، فمفيش دفعة تدل عليها.
+      // بنجرّب كل (شهر × عضو): اللي مش موجود بيتجاهل، اللي موجود بيتمسح.
+      circleMonths().forEach(function (mk) {
+        memberIds.forEach(function (uid) {
+          var id = payId(mk, uid);
+          if (!seen[id]) { seen[id] = true; pics.push(ref.collection('receipts').doc(id)); }
         });
       });
-    });
-    chain.then(function () {
+      return deletePics();
+    }).then(function () {
       var i = 0;
       function nextChunk() {
         if (i >= docs.length) return Promise.resolve();
@@ -614,11 +627,31 @@
     }).then(function () {
       return ref.delete();
     }).then(function () {
+      var gone = S.code;
       setBusy(false);
       detach();
+      dropCircle(gone);
+      // شاشة الجوه بتقول «الجمعية مش موجودة» أول ما المستند يتمسح،
+      // وبعد مسح ناجح الرسالة دي بتلخبط، فبنشيلها.
+      S.err = '';
       render();
-      if (cb) cb(null, docs.length);
+      setTimeout(function () { if (!S.code && S.err) { S.err = ''; render(); } }, 800);
+      if (cb) cb(null, docs.length + removed);
     }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+
+    /* الصور مفيش عليها list في القواعد (عشان محدش يسحب صور الجمعية كلها)،
+       فبنمسحها بالمسار من غير ما نقراها. ٦ في نفس الوقت عشان تخلص بسرعة. */
+    function deletePics() {
+      var i = 0;
+      function worker() {
+        if (i >= pics.length) return Promise.resolve();
+        var r = pics[i++];
+        return r.delete().then(function () { removed++; }, function () {}).then(worker);
+      }
+      var ps = [];
+      for (var w = 0; w < 6; w++) ps.push(worker());
+      return Promise.all(ps);
+    }
   }
 
   function leaveCircle(cb) {
