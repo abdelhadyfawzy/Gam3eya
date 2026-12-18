@@ -115,6 +115,26 @@ a { color: var(--accent); }
   direction: ltr;
 }
 .code-btn:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--edge); }
+.topbar-actions { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+.home-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1.5px solid var(--edge);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 2px 2px 0 var(--edge);
+  font-family: var(--font-body);
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.home-btn:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--edge); }
+.home-btn-ico { display: inline-flex; }
+.home-btn-ico svg { width: 13px; height: 13px; display: block; }
 
 /* ---------- ٣. العناوين ---------- */
 .page-title {
@@ -546,6 +566,11 @@ a { color: var(--accent); }
 
 /* ---------- ١٤. شاشة الدخول ---------- */
 .join-wrap { padding-top: 8px; }
+/* لما يكون فيه جمعيات، الهيدر بيبقى أقصر شوية عشان الليستة تبان من غير سكرول */
+.join-wrap--list .join-logo { width: 58px; height: 58px; margin: 2px auto 10px; border-radius: 18px; }
+.join-wrap--list .join-logo img { width: 40px; height: 40px; }
+.join-wrap--list .join-title { font-size: 23px; }
+.join-wrap--list .welcome { margin-bottom: 10px; }
 .join-logo {
   display: flex;
   align-items: center;
@@ -608,7 +633,59 @@ a { color: var(--accent); }
   padding: 1px 9px;
   line-height: 20px;
 }
-.ccard-sub { margin-top: 4px; font-size: 11.5px; color: var(--ink-3); }
+.ccard-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.ccard-meta { font-weight: 700; }
+.ccard-last { margin-top: 6px; font-size: 10.5px; font-weight: 700; color: var(--accent); }
+.role {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-body);
+  font-weight: 700;
+  font-size: 10.5px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+.role[data-role="admin"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.empty-circles {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: center;
+  padding: 22px 16px;
+}
+.empty-circles b { font-family: var(--font-head); font-weight: 800; font-size: 15.5px; }
+.empty-circles span { font-size: 12.5px; color: var(--ink-2); line-height: 1.8; }
+.home-actions { margin-top: 18px; }
+.linkish {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font-family: var(--font-body);
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.linkish:active { color: var(--ink); }
+.hint-line { font-size: 11.5px; color: var(--ink-3); line-height: 1.7; margin: -4px 0 10px; }
+.check-line { margin-top: 10px; text-align: center; font-size: 11.5px; color: var(--ink-3); }
 .seg {
   display: flex;
   gap: 6px;
