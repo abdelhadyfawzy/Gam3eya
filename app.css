@@ -938,3 +938,12 @@ a { color: var(--accent); }
 .prow .receipt + .receipt { margin-inline-start: -6px; }
 .dot--2 { opacity: 0.85; }
 .m-amt-sub { display: block; font-size: 10px; font-weight: 700; color: var(--ink-3); margin-top: 2px; }
+
+/* ===== الدور المشترك ===== */
+.prow--group { align-items: flex-start; }
+.tmem { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.tmem-name { font-size: 12.5px; font-weight: 700; color: var(--ink); flex: 1 1 auto; min-width: 0; }
+.tmem-state { font-size: 11px; color: var(--ink-3); }
+.tmem[data-paid="1"] .tmem-state { color: var(--green); }
+.tmem .receipt { width: 40px; height: 40px; }
+.partner-box { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line-strong); }

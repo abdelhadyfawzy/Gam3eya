@@ -196,9 +196,11 @@
     unsubs.push(ref.collection('members').onSnapshot(function (q) {
       S.members = q.docs.map(function (d) {
         var v = d.data() || {};
-        // name2 / phone2: الشخص التاني في نفس الدور (اختياري).
+        // partner: العضو الأساسي اللي الدور بتاعه مشترك معاه (اختياري).
+        // name2 / phone2: من النسخة القديمة، بنقراهم للتوافق بس.
         return { id: d.id, name: v.name || '', phone: v.phone || '',
-                 name2: v.name2 || '', phone2: v.phone2 || '', joinedAt: v.joinedAt || null };
+                 partner: v.partner || '', name2: v.name2 || '', phone2: v.phone2 || '',
+                 joinedAt: v.joinedAt || null };
       });
       patchEntry(code, { members: q.size }); // عشان العدد في الليستة يفضل صح
       render();
@@ -319,18 +321,76 @@
     });
     return listed.concat(rest);
   }
+  /* ---------- الأدوار ----------
+     الدور = عضو أساسي، وأي عضو تاني حاطط partner = العضو الأساسي.
+     الدور حصة واحدة في الشهر، سواء فيه شخص واحد أو اتنين.
+     الحساب كله بيتبني على turns() عشان أي مكان كان فاكر إن "عضو = دور"
+     يفضل صح لما الدور يشيل اتنين. */
+  var turnsCache = null, turnsSig = '';
+  function turnsSignature() {
+    var s = '';
+    S.members.forEach(function (m) { s += m.id + ':' + (m.partner || '') + '|'; });
+    return s + '#' + (C().order || []).join(',');
+  }
+  function turns() {
+    var sig = turnsSignature();
+    if (turnsCache && sig === turnsSig) return turnsCache;
+    var list = orderedMembers(), byId = {}, out = [], turnOf = {};
+    list.forEach(function (m) { byId[m.id] = m; });
+    // العضو ده تابع لمين؟ (لازم partner بيشاور على عضو موجود، وهو نفسه مش
+    // تابع لحد، ومش هو نفسه: مفيش سلاسل)
+    function anchorOf(m) {
+      if (!m.partner || m.partner === m.id) return null;
+      var a = byId[m.partner];
+      if (!a || a.partner) return null;
+      return a;
+    }
+    list.forEach(function (m) {
+      if (anchorOf(m)) return;              // ده هيلحق بدور حد تاني
+      var t = { anchor: m, members: [m] };
+      out.push(t); turnOf[m.id] = t;
+    });
+    list.forEach(function (m) {
+      var a = anchorOf(m);
+      if (!a) return;
+      var t = turnOf[a.id];
+      if (t && t.members.length < 2) { t.members.push(m); turnOf[m.id] = t; }
+      else { var own = { anchor: m, members: [m] }; out.push(own); turnOf[m.id] = own; }
+    });
+    out.sort(function (x, y) { return list.indexOf(x.anchor) - list.indexOf(y.anchor); });
+    turnsCache = out; turnsSig = sig;
+    return out;
+  }
+  function turnCount() { return turns().length; }
+  function turnOfMember(id) {
+    var ts = turns(), i, j;
+    for (i = 0; i < ts.length; i++) {
+      for (j = 0; j < ts[i].members.length; j++) if (ts[i].members[j].id === id) return ts[i];
+    }
+    return null;
+  }
   function turnIndex(id) {
-    var list = orderedMembers(), i;
-    for (i = 0; i < list.length; i++) if (list[i].id === id) return i; // 0-based
-    return -1;
+    var t = turnOfMember(id);
+    return t ? turns().indexOf(t) : -1;
   }
   function memberMonth(id) {
     var i = turnIndex(id);
     return i < 0 ? null : ymAdd(startKey(), i);
   }
+  function collectorTurn(monthKey) {
+    var ts = turns(), i = ymDiff(startKey(), monthKey);
+    return (i >= 0 && i < ts.length) ? ts[i] : null;
+  }
+  // للتوافق: أماكن محتاجة عضو واحد بس
   function collectorOf(monthKey) {
-    var list = orderedMembers(), i = ymDiff(startKey(), monthKey);
-    return (i >= 0 && i < list.length) ? list[i] : null;
+    var t = collectorTurn(monthKey);
+    return t ? t.anchor : null;
+  }
+  function turnNames(t) {
+    var out = [];
+    if (!t) return '';
+    t.members.forEach(function (m) { out.push(m.name); });
+    return out.join(' و ');
   }
   function isAdmin() { return !!(S.circle && S.circle.adminUid && S.circle.adminUid === S.uid); }
   function me() {
@@ -339,9 +399,8 @@
     return null;
   }
 
-  /* الدور ممكن يشيل شخصين. المستند واحد (نفس العضو): اسم ورقم أساسي،
-     واسم ورقم تاني اختياري. ليه مستند واحد؟ لأن الـ Rules بتسمح للعضو
-     يكتب على مستنده هو بس، فاللي بيدير الدور هو اللي بيرفع الصورتين. */
+  /* اسم ورقم تاني على نفس المستند: ده من النسخة القديمة (قبل الأدوار
+     المشتركة). لسه بنقراه ونعرضه لو موجود، بس مفيش واجهة بتكتبه. */
   function slotPeople(m) {
     var out = [];
     if (!m) return out;
@@ -355,17 +414,53 @@
     return out.join(' و ');
   }
   function isPair(m) { return !!(m && m.name2); }
+
   function paidMap(monthKey) { return S.payments[monthKey] || {}; }
-  // صاحب الدور في الشهر مايدفعش. بس لو عنده دفعة متسجلة للشهر ده (بيانات قديمة)
-  // بنعتبره دافع عادي، عشان الأرقام تفضل مطابقة للدفعات اللي فعلاً متسجلة.
-  function exemptId(monthKey) {
-    var c = collectorOf(monthKey);
-    return (c && !paidMap(monthKey)[c.id]) ? c.id : '';
+  function payOf(monthKey, id) { return paidMap(monthKey)[id] || null; }
+  // العضو مغطّى في الشهر ده: عنده دفعة بنفسه، أو صاحب دوره سجّل نصيبه
+  // (coversPartner على دفعة صاحب الدور).
+  function isCovered(monthKey, id) {
+    var pm = paidMap(monthKey);
+    if (pm[id]) return true;
+    var m = memberById(id);
+    if (m && m.partner) {
+      var a = pm[m.partner];
+      if (a && a.coversPartner) return true;
+    }
+    return false;
   }
-  function payersCount(monthKey) { return Math.max(0, count() - (exemptId(monthKey) ? 1 : 0)); }
-  function paidCount(monthKey) {
-    var ex = exemptId(monthKey);
-    return Object.keys(paidMap(monthKey)).filter(function (id) { return !!memberById(id) && id !== ex; }).length;
+  // الدور اللي بيقبض الشهر ده مايدفعش. بس لو أي حد فيه عنده دفعة مسجلة
+  // (بيانات قديمة) بنعتبر الدور دافع عادي، عشان الأرقام تفضل مطابقة.
+  function exemptTurn(monthKey) {
+    var t = collectorTurn(monthKey), paid = false;
+    if (!t) return null;
+    t.members.forEach(function (m) { if (paidMap(monthKey)[m.id]) paid = true; });
+    return paid ? null : t;
+  }
+  function payersCount(monthKey) { return Math.max(0, count() - (exemptTurn(monthKey) ? 1 : 0)); }
+  // الدور اكتمل لما كل أعضائه يبقوا مغطيين
+  function paidTurns(monthKey) {
+    var ex = exemptTurn(monthKey), n = 0;
+    turns().forEach(function (t) {
+      if (t === ex) return;
+      var all = true;
+      t.members.forEach(function (m) { if (!isCovered(monthKey, m.id)) all = false; });
+      if (all) n++;
+    });
+    return n;
+  }
+  function paidCount(monthKey) { return paidTurns(monthKey); }
+  // المحصّل: مجموع أنصبة الأعضاء المغطيين. النص بيدخل بنصه.
+  // للجمعيات القديمة الرقم ده = عدد الدافعين × المبلغ، زي الأول بالظبط.
+  function collectedAmount(monthKey) {
+    var ex = exemptTurn(monthKey), total = 0;
+    turns().forEach(function (t) {
+      if (t === ex) return;
+      var n = 0;
+      t.members.forEach(function (m) { if (isCovered(monthKey, m.id)) n++; });
+      total += (n / t.members.length) * amount();
+    });
+    return total;
   }
   function memberById(id) {
     var i;
@@ -374,11 +469,16 @@
   }
   // الشهور اللي المفروض العضو يدفع فيها (شهر دوره مش منهم)
   function owedMonthsFor(id) {
-    return circleMonths().filter(function (k) { return exemptId(k) !== id; }).length;
+    return circleMonths().filter(function (k) {
+      var ex = exemptTurn(k), inside = false;
+      if (!ex) return true;
+      ex.members.forEach(function (m) { if (m.id === id) inside = true; });
+      return !inside;
+    }).length;
   }
   function paidMonthsFor(id) {
     var n = 0;
-    Object.keys(S.payments).forEach(function (k) { if (S.payments[k][id]) n++; });
+    Object.keys(S.payments).forEach(function (k) { if (isCovered(k, id)) n++; });
     return n;
   }
   function circleMonths() {
@@ -528,15 +628,47 @@
       }).catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
 
-  /* الأدمن بيحط الاسم والرقم التاني على دور عضو موجود.
-     الـRules بتسمحله بالحقلين دول بس (name2 / phone2) في جمعيته هو. */
-  function savePartner(uid, name2, phone2, cb) {
+  /* الدمج: العضو التاني بيتكتب على مستنده partner = العضو الأساسي.
+     الـRules بتسمح للأدمن بالحقل ده بس (partner) في جمعيته هو.
+     وبنسجّب عدد الأدوار على عدد الأدوار الفعلي عشان الشهور تفضل مظبوطة. */
+  function linkPartner(anchorUid, partnerUid, cb) {
     if (!S.code || !S.uid) return;
+    var after = Math.max(2, turnCount() - 1);
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(partnerUid)
+      .set({ partner: anchorUid }, { merge: true })
+      .then(function () {
+        if (count() > after) return db.collection('circles').doc(S.code).update({ count: after });
+        return null;
+      })
+      .then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+  // فك الدمج: العضو يرجع دوره لوحده في آخر الترتيب، والشهور تزيد واحد.
+  function unlinkPartner(uid, cb) {
+    if (!S.code || !S.uid) return;
+    var after = turnCount() + 1;
     setBusy(true);
     db.collection('circles').doc(S.code).collection('members').doc(uid)
-      .set({ name2: name2, phone2: phone2 }, { merge: true }).then(function () {
-        setBusy(false); if (cb) cb(null);
-      }).catch(function (e) { setBusy(false); if (cb) cb(e); });
+      .set({ partner: '' }, { merge: true })
+      .then(function () {
+        if (count() < after && after <= 30) return db.collection('circles').doc(S.code).update({ count: after });
+        return null;
+      })
+      .then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+  /* صاحب الدور بيسجّل نصيب شريكه على مستنده هو (coversPartner)، من غير ما
+     حد يكتب على مستند حد تاني. الصورة بتروح dataUrl2 على نفس المستند. */
+  function coverPartner(monthKey, on, cb) {
+    if (!S.code || !S.uid) return;
+    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
+    setBusy(true);
+    ref.set({
+      uid: S.uid, month: monthKey, amount: amount(), coversPartner: !!on,
+      paidAt: firebase.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
 
   function payId(monthKey, uid) { return monthKey + '__' + uid; }
@@ -662,6 +794,19 @@
     }).catch(function (e) { setBusy(false); cb(e); });
   }
 
+  /* صورة العضو في الشهر: صورته هو، أو صورة صاحب دوره لو هو مغطّى بيه
+     (صورته بتتخزن في dataUrl2 على مستند صاحب الدور). */
+  function receiptRef(monthKey, id) {
+    var m = memberById(id), pm = paidMap(monthKey);
+    if (!m) return null;
+    if (pm[id] && pm[id].hasReceipt) return { uid: id, slot: 1 };
+    if (m.partner) {
+      var a = pm[m.partner];
+      if (a && a.hasReceipt2) return { uid: m.partner, slot: 2 };
+    }
+    return null;
+  }
+
   // كاش الصور في الذاكرة للجلسة: الصورة بتتنزّل لما حد يدوس عليها بس.
   var receiptCache = {};
   function receiptKey(monthKey, uid, slot) { return payId(monthKey, uid) + (slot === 2 ? '#2' : ''); }
@@ -681,9 +826,17 @@
   }
 
   // شيل عضو: نفس المسار للاتنين — العضو بيشيل نفسه، أو الأدمن بيشيل حد.
+  // لو العضو كان لوحده في دوره، عدد الأدوار بيقل، فبنقلل عدد الشهور معاه
+  // عشان الشهور تفضل مساوية للأدوار.
   function removeMember(uid, cb) {
+    var m = memberById(uid);
+    var wasSolo = !!(m && !m.partner && !S.members.some(function (x) { return x.partner === uid; }));
     setBusy(true);
     db.collection('circles').doc(S.code).collection('members').doc(uid).delete()
+      .then(function () {
+        if (wasSolo && count() > 2) return db.collection('circles').doc(S.code).update({ count: count() - 1 });
+        return null;
+      })
       .then(function () {
         setBusy(false);
         if (uid === S.uid) { dropCircle(S.code); detach(); render(); }
@@ -779,12 +932,16 @@
     savedList: savedList, saveCircle: saveCircle, dropCircle: dropCircle, lastOpened: lastOpened,
     C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
     slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
+    turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, collectorTurn: collectorTurn,
+    turnNames: turnNames, isCovered: isCovered, exemptTurn: exemptTurn, paidTurns: paidTurns,
+    collectedAmount: collectedAmount, payOf: payOf, receiptRef: receiptRef,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
-    paidCount: paidCount, exemptId: exemptId, payersCount: payersCount,
+    paidCount: paidCount, payersCount: payersCount,
     owedMonthsFor: owedMonthsFor, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
-    saveSettings: saveSettings, saveMe: saveMe, savePartner: savePartner, markPaid: markPaid, isAdmin: isAdmin,
+    saveSettings: saveSettings, saveMe: saveMe, linkPartner: linkPartner, unlinkPartner: unlinkPartner,
+    coverPartner: coverPartner, markPaid: markPaid, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
     openSaved: openSaved, refreshSaved: refreshSaved, patchEntry: patchEntry,
@@ -1002,21 +1159,21 @@
   }
 
   function collectorCard(monthKey) {
-    var c = G.C();
-    var col = G.collectorOf(monthKey);
-    var people = G.slotPeople(col);
+    var t = G.collectorTurn(monthKey);
+    var people = t ? t.members : [];
     var pot = G.amount() * G.payersCount(monthKey);
-    var got = G.paidCount(monthKey) * G.amount();
+    var got = G.collectedAmount(monthKey);
     var left = Math.max(0, pot - got);
     var pct = pot > 0 ? Math.min(100, Math.round((got / pot) * 100)) : 0;
-    var allPaid = G.payersCount(monthKey) > 0 && G.paidCount(monthKey) >= G.payersCount(monthKey);
+    var allPaid = G.payersCount(monthKey) > 0 && got >= pot;
+    var mine = people.some(function (m) { return m.id === S.uid; });
 
     var html = '<section class="card card--hero">' +
       '<div class="collect-label"><span>بيقبض الشهر ده</span>' +
-      (col && col.id === S.uid ? '<span class="chip">ده انت</span>' : '') + '</div>';
+      (mine ? '<span class="chip">ده انت</span>' : '') + '</div>';
 
-    if (col) {
-      html += '<div class="collect-name">' + esc(G.slotNames(col)) + '</div>';
+    if (t) {
+      html += '<div class="collect-name">' + esc(G.turnNames(t)) + '</div>';
       html += people.map(function (p, i) {
         return '<div class="ipay-box' + (i ? ' ipay-box--second' : '') + '">' +
           '<div class="ipay-l"><span>انستاباي' + (people.length > 1 ? ' · ' + esc(p.name) : '') + '</span>' +
@@ -1034,17 +1191,17 @@
     }
 
     html += '<div class="hero-rows">' +
-      '<div class="hrow"><span>من كل واحد</span><b>' + money(G.amount()) + ' ج</b></div>' +
+      '<div class="hrow"><span>من كل دور</span><b>' + money(G.amount()) + ' ج</b></div>' +
       '<div class="hrow"><span>القبض كله</span><b class="accent">' + money(pot) + ' ج</b></div>' +
       (people.length > 1
-        ? '<div class="hrow"><span>نصيب كل واحد من القبض</span><b class="accent">' + moneyS(pot / 2) + ' ج</b></div>'
+        ? '<div class="hrow"><span>نصيب كل واحد من القبض</span><b class="accent">' + moneyS(pot / people.length) + ' ج</b></div>'
         : '') +
-      '<div class="hrow"><span>اتحصل</span><b class="' + (got >= pot && pot > 0 ? 'good' : '') + '">' + money(got) + ' ج</b></div>' +
-      '<div class="hrow"><span>الباقي</span><b class="' + (left > 0 ? 'warn' : 'good') + '">' + (left > 0 ? money(left) + ' ج' : 'خلص') + '</b></div>' +
+      '<div class="hrow"><span>اتحصل</span><b class="' + (got >= pot && pot > 0 ? 'good' : '') + '">' + moneyS(got) + ' ج</b></div>' +
+      '<div class="hrow"><span>الباقي</span><b class="' + (left > 0 ? 'warn' : 'good') + '">' + (left > 0 ? moneyS(left) + ' ج' : 'خلص') + '</b></div>' +
       '</div>' +
       '<div class="bar" data-done="' + (allPaid ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
-      '<div class="bar-note"><span>دفع <b>' + ar(G.paidCount(monthKey)) + ' من ' + ar(G.payersCount(monthKey)) + '</b>' +
-      (G.exemptId(monthKey) ? ' · بدون صاحب الدور' : '') + '</span>' +
+      '<div class="bar-note"><span>دفع <b>' + ar(G.paidTurns(monthKey)) + ' من ' + ar(G.payersCount(monthKey)) + '</b>' +
+      (G.exemptTurn(monthKey) ? ' · بدون صاحب الدور' : '') + '</span>' +
       '<span><b>' + ar(pct) + '%</b></span></div>' +
       '</section>';
     return html;
@@ -1053,38 +1210,55 @@
   function myPayCard(monthKey) {
     var m = G.me();
     if (!m) return '';
-    var people = G.slotPeople(m);
-    var pair = people.length > 1;
-    if (G.exemptId(monthKey) === S.uid) {
-      return '<div class="card card--note"><b>' + (pair ? 'انتو الاتنين أصحاب الدور الشهر ده.' : 'انت صاحب الدور الشهر ده.') + '</b><br>' +
+    var t = G.turnOfMember(S.uid);
+    var partner = null;
+    if (t) t.members.forEach(function (x) { if (x.id !== S.uid) partner = x; });
+    var share = partner ? G.amount() / 2 : G.amount();
+    var ex = G.exemptTurn(monthKey);
+
+    if (ex && t === ex) {
+      return '<div class="card card--note"><b>' + (partner ? 'انتو الاتنين أصحاب الدور الشهر ده.' : 'انت صاحب الدور الشهر ده.') + '</b><br>' +
         'مش مطلوب منكو دفع، والباقيين بيحوّلوا ليكو.</div>';
     }
-    var pay = G.paidMap(monthKey)[S.uid];
+
+    var pay = G.payOf(monthKey, S.uid);
     var paid = !!pay;
-    var nRec = (pay && pay.hasReceipt ? 1 : 0) + (pay && pay.hasReceipt2 ? 1 : 0);
     var html = '<div class="card">' +
       '<div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
       '<b class="' + (paid ? 'good' : 'warn') + '">' + (paid ? 'متسجل ✓' : 'لسه') + '</b></div>';
-    if (pair) {
-      html += '<div class="pair-note">الدور ده فيه اتنين: نصيب كل واحد ' + moneyS(G.amount() / 2) +
-        ' ج في الشهر، وكل واحد بيرفع صورة تحويله.</div>';
+    if (partner) {
+      html += '<div class="pair-note">الدور ده فيه اتنين: نصيبك ' + moneyS(share) + ' ج، ونصيب ' +
+        esc(firstName(partner.name)) + ' ' + moneyS(share) + ' ج.</div>';
     }
     html += '<div class="btn-row" style="margin-top:0">' +
         '<button class="btn ' + (paid ? 'btn--ghost' : 'btn--green') + ' btn--small" data-act="toggle-me" data-paid="' + (paid ? 1 : 0) + '">' +
           (paid ? 'شيل علامة الدفع' : 'سجّل إنك دفعت') + '</button>' +
         '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="1">' +
-          (pair ? 'صورة ' + esc(firstName(people[0].name))
-                : (pay && pay.receiptUrl ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل')) + '</button>' +
+          (pay && pay.hasReceipt ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل') + '</button>' +
       '</div>';
-    if (pair) {
-      html += '<div class="btn-row" style="margin-top:8px">' +
-        '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="2">' +
-          'صورة ' + esc(firstName(people[1].name)) + '</button></div>';
+
+    // بلوك الشريك: للأساسي بس، وبيشتغل بعد ما هو يسجّل دفعته.
+    if (partner && !m.partner) {
+      var ppay = G.payOf(monthKey, partner.id);
+      var covered = ppay ? true : !!(pay && pay.coversPartner);
+      var pref = G.receiptRef(monthKey, partner.id);
+      html += '<div class="partner-box">' +
+        '<div class="hrow"><span>نصيب ' + esc(firstName(partner.name)) + '</span>' +
+        '<b class="' + (covered ? 'good' : 'warn') + '">' + (covered ? 'دفع ✓' : 'لسه') + '</b></div>' +
+        '<div class="btn-row" style="margin-top:10px">' +
+          (ppay
+            ? '<span class="hint">دفع من موبايله</span>'
+            : (covered
+                ? '<button class="btn btn--ghost btn--small" data-act="cover" data-month="' + monthKey + '" data-on="0">شيل تسجيل نصيبه</button>'
+                : '<button class="btn btn--ghost btn--small" data-act="cover" data-month="' + monthKey + '" data-on="1"' + (paid ? '' : ' disabled') + '>سجّل إنه دفع</button>')) +
+          (pref ? '' : '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="2"' + (paid ? '' : ' disabled') + '>ارفع صورته</button>') +
+        '</div>' +
+        (!paid ? '<div class="hint" style="margin-top:8px">سجّل دفعتك الأول، وبعدها تقدر تسجّل نصيبه وترفع صورته.</div>' : '') +
+        '</div>';
     }
-    if (nRec) {
-      html += '<div style="margin-top:10px;font-size:11.5px;color:var(--ink-3)">' +
-        (pair ? 'صور التحويل المرفوعة: ' + ar(nRec) + ' من ' + ar(2) : 'صورة التحويل مرفوعة ✓') +
-        ' · دوس على «' + (pair ? '١ / ٢' : 'صورة') + '» في اللستة تحت تشوفها.</div>';
+    if (m.partner) {
+      var an = G.memberById(m.partner);
+      html += '<div class="hint" style="margin-top:10px">انت في دور ' + esc(an ? an.name : '—') + '، ونصيبك ' + moneyS(share) + ' ج.</div>';
     }
     return html + '</div>';
   }
@@ -1096,63 +1270,94 @@
     return '<button class="receipt receipt--btn" data-act="receipt" data-month="' + monthKey + '" data-uid="' + uid + '" data-slot="' + (slot || 1) + '" aria-label="صورة التحويل">' + esc(label || 'صورة') + '</button>';
   }
 
+  function turnState(monthKey, t) {
+    var covered = 0;
+    t.members.forEach(function (m) { if (G.isCovered(monthKey, m.id)) covered++; });
+    return { covered: covered, total: t.members.length, done: covered === t.members.length };
+  }
+
+  function amountCell(monthKey, t, color) {
+    return '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:' + color + '">' + money(G.amount()) + ' ج' +
+      (t.members.length > 1 ? '<small class="m-amt-sub">' + moneyS(G.amount() / 2) + ' لكل واحد</small>' : '') + '</div>';
+  }
+
+  /* صف دور في لستة الدفع. الدور اللي فيه شخص واحد زي الأول بالظبط،
+     واللي فيه اتنين بيقعدوا في صف واحد وتحت كل اسم حالته وصورته. */
+  function turnRow(monthKey, t, color) {
+    var mine = t.members.some(function (m) { return m.id === S.uid; });
+    var st = turnState(monthKey, t);
+
+    if (t.members.length === 1) {
+      var m = t.members[0];
+      var p = G.payOf(monthKey, m.id);
+      var ref = G.receiptRef(monthKey, m.id);
+      var tm = '';
+      if (p && p.paidAt && p.paidAt.toDate) {
+        var d = p.paidAt.toDate();
+        tm = ' · الساعة ' + ar(pad2s(d.getHours())) + ':' + ar(pad2s(d.getMinutes()));
+      }
+      var mk = G.memberMonth(m.id);
+      var sub = st.done
+        ? ((ref ? 'رفع صورة التحويل' : 'من غير صورة') + tm)
+        : (mk ? 'دوره ' + ymName(mk) : '');
+      return '<li class="prow" data-paid="' + (st.done ? 1 : 0) + '" data-me="' + (mine ? 1 : 0) + '">' +
+        (ref ? receiptBtn(monthKey, ref.uid, true, ref.slot, 'صورة') : '') +
+        '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
+        '<div class="p-sub">' + sub + '</div></div>' +
+        amountCell(monthKey, t, color) +
+        '</li>';
+    }
+
+    var rows = t.members.map(function (x) {
+      var cov = G.isCovered(monthKey, x.id);
+      var own = G.payOf(monthKey, x.id);
+      var ref = G.receiptRef(monthKey, x.id);
+      var who = own ? 'دفع' : (cov ? 'مسجّل عند ' + firstName(t.anchor.name) : 'لسه');
+      return '<div class="tmem" data-paid="' + (cov ? 1 : 0) + '">' +
+        '<span class="tmem-name">' + esc(x.name) + (x.id === S.uid ? ' (انت)' : '') + '</span>' +
+        '<span class="tmem-state">' + who + '</span>' +
+        (ref ? receiptBtn(monthKey, ref.uid, true, ref.slot, 'صورة') : '') +
+        '</div>';
+    }).join('');
+
+    return '<li class="prow prow--group" data-paid="' + (st.done ? 1 : 0) + '" data-me="' + (mine ? 1 : 0) + '">' +
+      '<div class="prow-main">' +
+      '<div class="p-name p-name--pair">' + esc(G.turnNames(t)) + '</div>' +
+      '<div class="p-sub">دفع ' + ar(st.covered) + ' من ' + ar(st.total) + (st.done ? ' ✓' : '') + '</div>' +
+      rows +
+      '</div>' + amountCell(monthKey, t, color) +
+      '</li>';
+  }
+
   function paidList(monthKey) {
-    var pm = G.paidMap(monthKey);
-    var list = G.orderedMembers().filter(function (m) { return !!pm[m.id]; });
+    var ex = G.exemptTurn(monthKey);
+    var list = G.turns().filter(function (t) { return t !== ex && turnState(monthKey, t).done; });
     if (!list.length) return '';
     var html = '<h3 class="sec-title">اللي دفعوا <span class="count">' + ar(list.length) + '</span></h3><ul class="rows">';
-    list.forEach(function (m) {
-      var p = pm[m.id];
-      var t = '';
-      if (p.paidAt && p.paidAt.toDate) {
-        var d = p.paidAt.toDate();
-        t = 'الساعة ' + ar(pad2s(d.getHours())) + ':' + ar(pad2s(d.getMinutes()));
-      }
-      var pair = G.isPair(m);
-      var nRec = (p.hasReceipt ? 1 : 0) + (p.hasReceipt2 ? 1 : 0);
-      var sub = pair
-        ? (nRec === 2 ? 'الصورتين اتحمّلوا' : (nRec === 1 ? 'صورة واحدة من اتنين' : 'من غير صور'))
-        : (p.hasReceipt ? 'رفع صورة التحويل' : 'من غير صورة');
-      html += '<li class="prow" data-paid="1" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
-        receiptBtn(monthKey, m.id, !!p.hasReceipt, 1, pair ? '١' : 'صورة') +
-        receiptBtn(monthKey, m.id, !!p.hasReceipt2, 2, '٢') +
-        '<div class="prow-main"><div class="p-name' + (pair ? ' p-name--pair' : '') + '">' + esc(G.slotNames(m)) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
-        '<div class="p-sub">' + sub + (t ? ' · ' + t : '') + '</div></div>' +
-        '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--green)">' + money(G.amount()) + ' ج' +
-        (pair ? '<small class="m-amt-sub">' + moneyS(G.amount() / 2) + ' لكل واحد</small>' : '') + '</div>' +
-        '</li>';
-    });
+    list.forEach(function (t) { html += turnRow(monthKey, t, 'var(--green)'); });
     return html + '</ul>';
   }
   function pad2s(n) { return n < 10 ? '0' + n : '' + n; }
 
   function unpaidList(monthKey) {
-    var pm = G.paidMap(monthKey);
-    var ex = G.exemptId(monthKey);
-    var list = G.orderedMembers().filter(function (m) { return !pm[m.id] && m.id !== ex; });
+    var ex = G.exemptTurn(monthKey);
+    var list = G.turns().filter(function (t) { return t !== ex && !turnState(monthKey, t).done; });
     if (!list.length) return '';
     var html = '<h3 class="sec-title">لسه ما دفعوش <span class="count">' + ar(list.length) + '</span></h3><ul class="rows">';
-    list.forEach(function (m) {
-      html += '<li class="prow" data-paid="0" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
-        '<div class="prow-main"><div class="p-name' + (G.isPair(m) ? ' p-name--pair' : '') + '">' + esc(G.slotNames(m)) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
-        '<div class="p-sub">' + (G.memberMonth(m.id) ? 'دوره ' + ymName(G.memberMonth(m.id)) : '') + '</div></div>' +
-        '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--ink-3)">' + money(G.amount()) + ' ج' +
-        (G.isPair(m) ? '<small class="m-amt-sub">' + moneyS(G.amount() / 2) + ' لكل واحد</small>' : '') + '</div>' +
-        '</li>';
-    });
+    list.forEach(function (t) { html += turnRow(monthKey, t, 'var(--ink-3)'); });
     return html + '</ul>';
   }
 
   function exemptRow(monthKey) {
-    var ex = G.exemptId(monthKey);
-    if (!ex) return '';
-    var m = G.memberById(ex);
-    if (!m) return '';
+    var t = G.exemptTurn(monthKey);
+    if (!t) return '';
+    var mine = t.members.some(function (m) { return m.id === S.uid; });
+    var pair = t.members.length > 1;
     return '<h3 class="sec-title">صاحب الدور</h3><ul class="rows">' +
-      '<li class="prow prow--exempt" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
-      '<div class="prow-main"><div class="p-name' + (G.isPair(m) ? ' p-name--pair' : '') + '">' + esc(G.slotNames(m)) + (m.id === S.uid ? ' (انت)' : '') +
-      ' <span class="tag">' + (G.isPair(m) ? 'مش بيدفعوا' : 'مش بيدفع') + '</span></div>' +
-      '<div class="p-sub">' + (G.isPair(m) ? 'بيقبضوا الشهر ده والقبض بينهم' : 'بيقبض الشهر ده') + '</div></div>' +
+      '<li class="prow prow--exempt" data-me="' + (mine ? 1 : 0) + '">' +
+      '<div class="prow-main"><div class="p-name' + (pair ? ' p-name--pair' : '') + '">' + esc(G.turnNames(t)) + (mine ? ' (انت)' : '') +
+      ' <span class="tag">' + (pair ? 'مش بيدفعوا' : 'مش بيدفع') + '</span></div>' +
+      '<div class="p-sub">' + (pair ? 'بيقبضوا الشهر ده والقبض بينهم' : 'بيقبض الشهر ده') + '</div></div>' +
       '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--ink-3)">معفي</div>' +
       '</li></ul>';
   }
@@ -1204,12 +1409,13 @@
         '<button class="btn" data-act="tab" data-tab="setup">روح للإعداد</button>' + sign();
     }
 
-    var pairs = list.filter(function (m) { return G.isPair(m); }).length;
-    html += '<p class="lead">' + ar(list.length) + ' من ' + ar(G.count()) + ' أدوار' +
-      (pairs ? ' · فيهم ' + ar(pairs) + ' دور فيه شخصين' : '') + '.<br>' +
+    var ts = G.turns();
+    var shared = ts.filter(function (t) { return t.members.length > 1; }).length;
+    html += '<p class="lead">' + ar(ts.length) + ' من ' + ar(G.count()) + ' أدوار' +
+      (shared ? ' · فيهم ' + ar(shared) + ' دور مشترك' : '') + '.<br>' +
       'كل دور بيدفع ' + money(G.amount()) + ' ج في الشهر، وفي شهره مايدفعش وياخد القبض ' +
       money(G.amount() * Math.max(0, G.count() - 1)) + ' ج.' +
-      (pairs ? '<br>الدور اللي فيه اتنين بيتقسم بينهم: نصيب كل واحد ' + moneyS(G.amount() / 2) +
+      (shared ? '<br>الدور المشترك بيتقسم بينهم: نصيب كل واحد ' + moneyS(G.amount() / 2) +
         ' ج في الدفع، و' + moneyS(G.amount() * Math.max(0, G.count() - 1) / 2) + ' ج من القبض.' : '') + '</p>';
 
     if (!list.length) {
@@ -1218,17 +1424,22 @@
 
     var admin = G.isAdmin();
     list.forEach(function (m, i) {
-      var mk = G.memberMonth(m.id);
+      var t = G.turnOfMember(m.id);
+      var ti = t ? ts.indexOf(t) : -1;
+      var mk = ti >= 0 ? ymAdd(G.startKey(), ti) : null;
       var paidN = G.paidMonthsFor(m.id);
       var owed = G.owedMonthsFor(m.id);
       var pct = owed > 0 ? Math.min(100, Math.round((paidN / owed) * 100)) : 0;
       var mine = m.id === S.uid;
+      var inShared = t && t.members.length > 1;
+      var an = m.partner ? G.memberById(m.partner) : null;
+      var tag = an ? 'في دور ' + firstName(an.name) : (inShared ? 'دور مشترك' : (G.isPair(m) ? 'دور فيه شخصين' : ''));
       // div مش button، عشان جواه زرار الإزالة (زرار جوه زرار مش صح)
       html += '<div class="mcard" data-act="open-member" data-id="' + m.id + '">' +
         '<div class="mcard-top"><span class="mcard-name">' + esc(G.slotNames(m)) + (mine ? ' (انت)' : '') +
-        (G.isPair(m) ? ' <span class="tag">دور فيه شخصين</span>' : '') + '</span>' +
+        (tag ? ' <span class="tag">' + esc(tag) + '</span>' : '') + '</span>' +
         '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
-        (mk === S.month ? (G.isPair(m) ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده') : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1))) + '</span></div>' +
+        (mk === S.month ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده') : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(ti + 1))) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
@@ -1254,18 +1465,19 @@
       '، ' + ar(G.count()) + ' شهر. دوس على أي شهر تفتحه.</p><div class="hist">';
 
     G.circleMonths().slice().reverse().forEach(function (key) {
-      var n = G.paidCount(key);
-      var sum = n * G.amount();
+      var n = G.paidTurns(key);
+      var sum = G.collectedAmount(key);
+      var exT = G.exemptTurn(key);
       var list = G.orderedMembers();
       html += '<button class="hrow-hist" data-act="goto-month" data-month="' + key + '"' +
         (key === S.month ? ' data-now="1"' : '') + '>' +
         '<div class="hrow-top"><span class="hrow-month">' + ymLabel(key) + '</span>' +
-        '<span class="hrow-sum">' + (n > 0
-          ? 'دفع <b>' + ar(n) + ' من ' + ar(G.payersCount(key)) + '</b> · ' + money(sum) + ' ج'
+        '<span class="hrow-sum">' + (sum > 0
+          ? 'دفع <b>' + ar(n) + ' من ' + ar(G.payersCount(key)) + '</b> · ' + moneyS(sum) + ' ج'
           : 'لسه محدش دفع') + '</span></div>' +
         '<div class="hrow-dots">' + list.map(function (m) {
-          var p = G.paidMap(key)[m.id];
-          var ex = G.exemptId(key) === m.id;
+          var p = G.isCovered(key, m.id);
+          var ex = !!(exT && exT.members.some(function (x) { return x.id === m.id; }));
           var st = ex ? 'x' : (p ? 1 : 0);
           var out = '<span class="dot" data-paid="' + st + '" title="' + esc(m.name) + (ex ? ' · صاحب الدور' : '') + '">' +
             esc(m.name.charAt(0)) + '</span>';
@@ -1319,11 +1531,6 @@
       '<div class="field"><label for="me-phone">رقم انستاباي</label>' +
       '<input class="inp inp--text phone" id="me-phone" type="text" inputmode="tel" maxlength="30" value="' + esc(m ? m.phone : '') + '">' +
       '<span class="hint">بيظهر بشكل كبير في الشهر اللي بتقبض فيه.</span></div>' +
-      '<div class="field"><label for="me-name2">اسم تاني في نفس الدور (اختياري)</label>' +
-      '<input class="inp inp--text" id="me-name2" type="text" maxlength="30" placeholder="سيبها فاضية لو الدور ليك لوحدك" value="' + esc(m && m.name2 ? m.name2 : '') + '"></div>' +
-      '<div class="field"><label for="me-phone2">رقم انستاباي التاني</label>' +
-      '<input class="inp inp--text phone" id="me-phone2" type="text" inputmode="tel" maxlength="30" value="' + esc(m && m.phone2 ? m.phone2 : '') + '">' +
-      '<span class="hint">لو الدور بتاعك فيه شخص تاني: الاسمين والرقمين بيظهروا للكل في شهركو، وكل واحد فيكو بيرفع صورة تحويله.</span></div>' +
       '<button class="btn btn--ghost btn--small" data-act="save-me">حفظ بياناتي</button>' +
       '</div>';
 
@@ -1342,80 +1549,101 @@
   function pageMember(id) {
     var m = G.memberById(id);
     if (!m) return screenMembers();
+    var t = G.turnOfMember(m.id);
+    var shared = !!(t && t.members.length > 1);
     var mk = G.memberMonth(m.id);
+    var share = shared ? G.amount() / 2 : G.amount();
     var paidN = G.paidMonthsFor(m.id);
-    var total = G.amount() * G.owedMonthsFor(m.id);
-    var paidAmt = paidN * G.amount();
+    var total = share * G.owedMonthsFor(m.id);
+    var paidAmt = paidN * share;
+    var an = m.partner ? G.memberById(m.partner) : null;
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
       '<h2 class="page-title">' + esc(G.slotNames(m)) + '</h2>' + banner();
 
     html += '<div class="card"><div class="mdet">' +
-      '<div class="mdet-row"><span>دفع لحد دلوقتي</span><b class="accent">' + money(paidAmt) + ' ج</b></div>' +
+      '<div class="mdet-row"><span>دفع لحد دلوقتي</span><b class="accent">' + moneyS(paidAmt) + ' ج</b></div>' +
       '<div class="mdet-row"><span>فاضل عليه</span><b class="' + (total - paidAmt > 0 ? 'warn' : 'good') + '">' +
-        (total - paidAmt > 0 ? money(total - paidAmt) + ' ج' : 'خلص') + '</b></div>' +
-      '<div class="mdet-row"><span>إجمالي عليه</span><b>' + money(total) + ' ج</b></div>' +
+        (total - paidAmt > 0 ? moneyS(total - paidAmt) + ' ج' : 'خلص') + '</b></div>' +
+      '<div class="mdet-row"><span>إجمالي عليه</span><b>' + moneyS(total) + ' ج</b></div>' +
+      (shared ? '<div class="mdet-row"><span>نصيبه في الشهر</span><b>' + moneyS(share) + ' ج</b></div>' : '') +
       '<div class="mdet-row"><span>دوره</span><b>' + (mk ? ymLabel(mk) : '—') + '</b></div>' +
-      G.slotPeople(m).map(function (p, pi) {
-        return '<div class="mdet-row"><span>انستاباي' + (G.isPair(m) ? ' · ' + esc(p.name) : '') + '</span><b class="phone">' + esc(p.phone || '—') + '</b></div>';
+      (function () {
+        if (an) return '<div class="mdet-row"><span>دور مشترك مع</span><b>' + esc(an.name) + '</b></div>';
+        if (!shared) return '';
+        var other = null;
+        t.members.forEach(function (x) { if (x.id !== m.id) other = x; });
+        return other ? '<div class="mdet-row"><span>دور مشترك مع</span><b>' + esc(other.name) + '</b></div>' : '';
+      })() +
+      G.slotPeople(m).map(function (p) {
+        return '<div class="mdet-row"><span>انستاباي' + (G.slotPeople(m).length > 1 ? ' · ' + esc(p.name) : '') + '</span><b class="phone">' + esc(p.phone || '—') + '</b></div>';
       }).join('') +
       '</div></div>';
 
     html += '<h3 class="sec-title">الشهور</h3><div class="card card--flat"><div class="months" style="margin-top:0">' +
       G.circleMonths().map(function (key) {
-        var p = G.paidMap(key)[m.id];
-        var ex = G.exemptId(key) === m.id;
-        return '<span class="mon" data-paid="' + (ex ? 'x' : (p ? 1 : 0)) + '" data-turn="' + (mk === key ? 1 : 0) + '">' +
-          (p ? '✓ ' : '') + ymName(key) + (ex ? ' · صاحب الدور' : '') + '</span>';
+        var cov = G.isCovered(key, m.id);
+        var exT = G.exemptTurn(key);
+        var ex = !!(exT && exT.members.some(function (x) { return x.id === m.id; }));
+        return '<span class="mon" data-paid="' + (ex ? 'x' : (cov ? 1 : 0)) + '" data-turn="' + (mk === key ? 1 : 0) + '">' +
+          (cov ? '✓ ' : '') + ymName(key) + (ex ? ' · صاحب الدور' : '') + '</span>';
       }).join('') + '</div></div>';
 
     var recs = [];
     Object.keys(G.S.payments).forEach(function (k) {
-      var p = G.S.payments[k][m.id];
-      if (p && p.hasReceipt) recs.push({ k: k, slot: 1 });
-      if (p && p.hasReceipt2) recs.push({ k: k, slot: 2 });
+      var ref = G.receiptRef(k, m.id);
+      if (ref) recs.push({ k: k, ref: ref });
     });
     if (recs.length) {
       html += '<h3 class="sec-title">صور التحويل</h3><div class="months">' +
         recs.map(function (r) {
-          var who = G.isPair(m) ? ' · ' + esc(firstName(G.slotPeople(m)[r.slot - 1].name)) : '';
-          return '<button class="mon" data-act="receipt" data-month="' + r.k + '" data-uid="' + m.id + '" data-slot="' + r.slot + '">' +
-            ymName(r.k) + who + ' · شوف</button>';
+          var where = (r.ref.uid !== m.id && an) ? ' · عند ' + esc(firstName(an.name)) : '';
+          return '<button class="mon" data-act="receipt" data-month="' + r.k + '" data-uid="' + r.ref.uid + '" data-slot="' + r.ref.slot + '">' +
+            ymName(r.k) + where + ' · شوف</button>';
         }).join('') + '</div>';
     }
 
-    if (G.isPair(m)) {
-      html += '<div class="card card--note">الدور ده فيه اتنين. الأرقام اللي فوق للدور كله، ونصيب كل واحد النص: ' +
-        moneyS(G.amount() / 2) + ' ج في الشهر، و' + moneyS(G.amount() * Math.max(0, G.count() - 1) / 2) + ' ج من القبض.</div>';
+    // الأدمن بس: الدمج وفكه. الـRules بتسمحله بحقل partner بس.
+    if (G.isAdmin()) {
+      if (m.partner) {
+        html += '<h3 class="sec-title">دور مشترك</h3><div class="card">' +
+          '<div class="hrow"><span>في دور</span><b>' + esc(an ? an.name : '—') + '</b></div>' +
+          '<div class="btn-row" style="margin-top:12px">' +
+          '<button class="btn btn--ghost btn--small" data-act="unlink-partner" data-id="' + m.id + '">شيله من الدور</button>' +
+          '</div></div>';
+      } else if (!shared) {
+        var cands = G.turns().filter(function (t2) { return t2.members.length < 2 && t2.anchor.id !== m.id; });
+        if (cands.length && G.turnCount() > 2) {
+          html += '<h3 class="sec-title">حطّه في دور حد تاني</h3><div class="card">' +
+            '<span class="hint">هيتحط في نفس دور اللي تختاره، والدور ده يبقى فيه اتنين بيتقاسموا الحصة والقبض.</span>' +
+            '<div class="months" style="margin-top:10px">' +
+            cands.map(function (t2) {
+              var cmk = G.memberMonth(t2.anchor.id);
+              return '<button class="mon" data-act="link-partner" data-id="' + m.id + '" data-anchor="' + t2.anchor.id + '">' +
+                esc(t2.anchor.name) + (cmk ? ' · ' + ymName(cmk) : '') + '</button>';
+            }).join('') + '</div></div>';
+        }
+      }
     }
 
-    // الأدمن بس: يحط اسم ورقم تاني على الدور ده (الـRules بتسمحله بالحقلين دول بس).
-    if (G.isAdmin()) {
-      html += '<h3 class="sec-title">الدور فيه شخص تاني</h3>' +
-        '<div class="card form">' +
-        '<div class="field"><label for="p-name2">اسم تاني في نفس الدور</label>' +
-        '<input class="inp inp--text" id="p-name2" type="text" maxlength="30" placeholder="سيبها فاضية لو الدور لشخص واحد" value="' + esc(m.name2 || '') + '"></div>' +
-        '<div class="field"><label for="p-phone2">رقم انستاباي التاني</label>' +
-        '<input class="inp inp--text phone" id="p-phone2" type="text" inputmode="tel" maxlength="30" value="' + esc(m.phone2 || '') + '"></div>' +
-        '<span class="hint">لو الدور فيه اتنين: الاسمين والرقمين بيظهروا للكل في شهرهم، وكل واحد بيرفع صورة تحويله.</span>' +
-        '<button class="btn btn--ghost btn--small" data-act="save-partner" data-id="' + m.id + '">حفظ الدور</button>' +
-        '</div>';
+    if (G.isPair(m)) {
+      html += '<div class="card card--note">الشخص التاني على نفس المستند من النسخة القديمة: ' + esc(m.name2) + '.</div>';
     }
     return html + sign();
   }
 
   function pageOrder() {
-    var list = G.orderedMembers();
+    var ts = G.turns();
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
       '<h2 class="page-title">ترتيب الشهور</h2>' + banner() +
-      '<p class="lead">اللي فوق بيقبض أول شهر. حرّك أي حد فوق أو تحت، والترتيب بيتحفظ للكل.</p>' +
+      '<p class="lead">اللي فوق بيقبض أول شهر. حرّك أي دور فوق أو تحت، والترتيب بيتحفظ للكل.</p>' +
       '<div class="card">';
-    list.forEach(function (m, i) {
+    ts.forEach(function (t, i) {
       var mk = ymAdd(G.startKey(), i);
       html += '<div class="order-row">' +
         '<span class="order-num">' + ar(i + 1) + '</span>' +
-        '<span class="order-name">' + esc(m.name) + '<span style="color:var(--ink-3);font-weight:400"> · ' + ymLabel(mk) + '</span></span>' +
-        '<button class="order-mv" data-act="move" data-id="' + m.id + '" data-dir="-1"' + (i === 0 ? ' disabled' : '') + ' aria-label="فوق">▲</button>' +
-        '<button class="order-mv" data-act="move" data-id="' + m.id + '" data-dir="1"' + (i === list.length - 1 ? ' disabled' : '') + ' aria-label="تحت">▼</button>' +
+        '<span class="order-name">' + esc(G.turnNames(t)) + '<span style="color:var(--ink-3);font-weight:400"> · ' + ymLabel(mk) + '</span></span>' +
+        '<button class="order-mv" data-act="move" data-id="' + t.anchor.id + '" data-dir="-1"' + (i === 0 ? ' disabled' : '') + ' aria-label="فوق">▲</button>' +
+        '<button class="order-mv" data-act="move" data-id="' + t.anchor.id + '" data-dir="1"' + (i === ts.length - 1 ? ' disabled' : '') + ' aria-label="تحت">▼</button>' +
         '</div>';
     });
     return html + '</div>' + sign();
@@ -1582,7 +1810,16 @@
     if (act === 'move') { moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
 
     if (act === 'save-me') { doSaveMe(); return; }
-    if (act === 'save-partner') { doSavePartner(el.getAttribute('data-id')); return; }
+    if (act === 'link-partner') { askLink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
+    if (act === 'unlink-partner') { askUnlink(el.getAttribute('data-id')); return; }
+    if (act === 'cover') {
+      var cMonth = el.getAttribute('data-month'), cOn = el.getAttribute('data-on') === '1';
+      G.coverPartner(cMonth, cOn, function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+        else { flash = cOn ? 'اتسجل نصيب شريكك' : 'اتشال تسجيل نصيبه'; render(); }
+      });
+      return;
+    }
 
     if (act === 'delete-circle') {
       S.page = {
@@ -1676,42 +1913,73 @@
   function doSaveMe() {
     var n = document.getElementById('me-name');
     var p = document.getElementById('me-phone');
-    var n2 = document.getElementById('me-name2');
-    var p2 = document.getElementById('me-phone2');
     var name = (n && n.value || '').trim().replace(/\s+/g, ' ');
     var phone = (p && p.value || '').trim();
-    var name2 = (n2 && n2.value || '').trim().replace(/\s+/g, ' ');
-    var phone2 = (p2 && p2.value || '').trim();
     if (name.length < 2) { S.err = 'اكتب اسمك (حرفين على الأقل).'; render(); return; }
-    if (name2 && name2.length < 2) { S.err = 'اسم الشخص التاني حرفين على الأقل، أو سيب الخانة فاضية.'; render(); return; }
-    G.saveMe({ name: name, phone: phone, name2: name2, phone2: phone2 }, function (err) {
+    G.saveMe({ name: name, phone: phone }, function (err) {
       if (err) { S.err = err.message || String(err); render(); }
-      else { S.err = ''; flash = name2 ? 'اتحفظت بياناتكو' : 'اتحفظت بياناتك'; render(); }
+      else { S.err = ''; flash = 'اتحفظت بياناتك'; render(); }
     });
   }
 
-  function doSavePartner(uid) {
-    var n2 = document.getElementById('p-name2');
-    var p2 = document.getElementById('p-phone2');
-    var name2 = (n2 && n2.value || '').trim().replace(/\s+/g, ' ');
-    var phone2 = (p2 && p2.value || '').trim();
-    if (name2 && name2.length < 2) { S.err = 'اسم الشخص التاني حرفين على الأقل، أو سيب الخانة فاضية.'; render(); return; }
-    G.savePartner(uid, name2, phone2, function (err) {
-      if (err) {
-        S.err = (err.code === 'permission-denied')
-          ? 'مش مسموح لسه: لازم تحدّث الـRules في Firebase الأول عشان الأدمن يعدّل دور عضو تاني.'
-          : (err.message || String(err));
-        render();
-      } else { S.err = ''; flash = 'اتحفظ الدور'; render(); }
+  /* الدمج: تأكيد قبل التنفيذ، ولو فيه مدفوعات مسجلة بنقول إن الشهور هتترتب
+     من الأول (الشهور مربوطة بترتيب الأدوار). */
+  function askLink(partnerId, anchorId) {
+    var hasPay = false;
+    Object.keys(G.S.payments).forEach(function (k) {
+      if (Object.keys(G.S.payments[k]).length) hasPay = true;
     });
+    var pn = G.memberById(partnerId), an = G.memberById(anchorId);
+    S.page = {
+      type: 'confirm', title: 'دور مشترك',
+      text: (hasPay ? 'فيه مدفوعات مسجلة. الدمج بيقلل عدد الأدوار، فالشهور هتترتب من الأول ودفعة قديمة ممكن تظهر تحت شهر تاني. ' : '') +
+        (pn ? pn.name : '') + ' هيتحط في دور ' + (an ? an.name : '') +
+        '، والدور يبقى فيه اتنين بيتقاسموا الحصة والقبض.',
+      ok: 'ادمج'
+    };
+    pending = function () {
+      G.linkPartner(anchorId, partnerId, function (err) {
+        if (err) {
+          S.err = err.code === 'permission-denied'
+            ? 'مش مسموح لسه: لازم تحدّث الـRules في Firebase الأول عشان الأدمن يدمج دورين.'
+            : (err.message || String(err));
+          render();
+        } else { S.err = ''; flash = 'اتعمل الدور المشترك'; render(); }
+      });
+    };
+    render();
+  }
+
+  function askUnlink(id) {
+    var m = G.memberById(id);
+    S.page = {
+      type: 'confirm', title: 'فك الدور المشترك',
+      text: (m ? m.name : '') + ' هيرجع له دور لوحده في آخر الترتيب، وعدد الشهور هيزيد واحد.',
+      ok: 'افك'
+    };
+    pending = function () {
+      G.unlinkPartner(id, function (err) {
+        if (err) {
+          S.err = err.code === 'permission-denied'
+            ? 'مش مسموح لسه: لازم تحدّث الـRules في Firebase الأول.'
+            : (err.message || String(err));
+          render();
+        } else { S.err = ''; flash = 'اتفك الدور المشترك'; render(); }
+      });
+    };
+    render();
   }
 
   function moveMember(id, dir) {
-    var list = G.orderedMembers().map(function (m) { return m.id; });
-    var i = list.indexOf(id), j = i + dir;
-    if (i < 0 || j < 0 || j >= list.length) return;
-    var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
-    G.saveSettings({ order: list }, function (err) {
+    var ts = G.turns().slice();
+    var i = -1;
+    ts.forEach(function (t, k) { if (t.anchor.id === id) i = k; });
+    var j = i + dir;
+    if (i < 0 || j < 0 || j >= ts.length) return;
+    var tmp = ts[i]; ts[i] = ts[j]; ts[j] = tmp;
+    var order = [];
+    ts.forEach(function (t) { t.members.forEach(function (m) { order.push(m.id); }); });
+    G.saveSettings({ order: order }, function (err) {
       if (err) { S.err = err.message || String(err); render(); }
     });
   }
@@ -1733,10 +2001,10 @@
       var n = Math.round(toNum(e.target.value));
       if (n < 2) n = 2;
       if (n > MAX_COUNT) n = MAX_COUNT;
-      if (n < G.orderedMembers().length) {
-        n = G.orderedMembers().length;
+      if (n < G.turnCount()) {
+        n = G.turnCount();
         e.target.value = ar(n);
-        S.err = 'مش أقل من عدد الأعضاء اللي دخلوا (' + ar(n) + ').';
+        S.err = 'مش أقل من عدد الأدوار اللي عندك (' + ar(n) + ').';
         render();
         return;
       }
