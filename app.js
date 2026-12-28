@@ -451,7 +451,14 @@
     var hit = matchOf(self);
     if (!hit) return;
     db.collection('circles').doc(S.code).collection('members').doc(self.id)
-      .set({ claimTo: hit.m.id }, { merge: true }).catch(function () {});
+      .set({ claimTo: hit.m.id }, { merge: true })
+      .then(function () { S.claimErr = ''; })
+      .catch(function (e) {
+        // الأغلب إن القواعد القديمة لسه: مفيش حقل claimTo مسموح.
+        S.claimErr = 'فيه عضو بنفس اسمك أو رقمك، بس مش قادر أسجّل طلب الربط (' +
+          ((e && (e.code || e.message)) || 'error') + '). الأدمن لازم يحدّث قواعد Firebase الأول، وبعدها اقفل التطبيق وافتحه تاني.';
+        render();
+      });
   }
 
   function pendingClaims() {
@@ -1594,6 +1601,10 @@
     }
 
     // حساب جديد مستني تأكيد الأدمن إنه نفس عضو قديم
+    if (S.claimErr) {
+      html += '<div class="card card--note"><b>محتاج الأدمن يحدّث القواعد.</b><br>' + esc(S.claimErr) +
+        '<div class="empty-cta"><button class="btn btn--small" data-act="retry-claim">حاول تاني</button></div></div>';
+    }
     var sd = G.selfDoc();
     if (sd && sd.claimTo && !sd.linkedTo) {
       var tg = G.memberById(sd.claimTo);
@@ -2091,6 +2102,7 @@
     if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; S._top = true; render(); return; }
     if (act === 'order') { S.page = { type: 'order' }; render(); return; }
 
+    if (act === 'retry-claim') { S.claimErr = ''; G.armClaimCheck(); render(); return; }
     if (act === 'approve-claim') {
       if (!G.isAdmin()) return;
       G.approveClaim(el.getAttribute('data-id'), function (err) {
