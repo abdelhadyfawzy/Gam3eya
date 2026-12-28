@@ -201,6 +201,7 @@
         // name2 / phone2: من النسخة القديمة، بنقراهم للتوافق بس.
         return { id: d.id, name: v.name || '', phone: v.phone || '',
                  partner: v.partner || '', name2: v.name2 || '', phone2: v.phone2 || '',
+                 partners: (v.partners && v.partners.slice) ? v.partners.slice() : [],
                  linkedTo: v.linkedTo || '', claimTo: v.claimTo || '', ghost: !!v.ghost,
                  joinedAt: v.joinedAt || null };
       });
@@ -343,40 +344,63 @@
   function turnsSignature() {
     var s = '';
     S.members.forEach(function (m) {
-      s += m.id + ':' + (m.partner || '') + ':' + (m.linkedTo || '') + ':' + (m.claimTo || '') + '|';
+      s += m.id + ':' + (m.partner || '') + ':' + ((m.partners || []).join('+')) + ':' + (m.linkedTo || '') + ':' + (m.claimTo || '') + '|';
     });
     return s + '#' + (C().order || []).join(',');
+  }
+  // الأدوار اللي العضو شريك فيها (نص). الواحد ينفع يبقى نص في أكتر من دور،
+  // والأدمن هو اللي بيحددها بنفسه. الخانة القديمة partner لسه بتتقرا.
+  function anchorIdsOf(m) {
+    var out = [], i;
+    if (!m) return out;
+    if (m.partner) out.push(m.partner);
+    if (m.partners && m.partners.length) {
+      for (i = 0; i < m.partners.length; i++) if (out.indexOf(m.partners[i]) < 0) out.push(m.partners[i]);
+    }
+    return out.filter(function (x) { return x && x !== m.id; });
   }
   function turns() {
     var sig = turnsSignature();
     if (turnsCache && sig === turnsSig) return turnsCache;
-    var list = orderedMembers(), byId = {}, out = [], turnOf = {};
+    var list = orderedMembers(), byId = {}, out = [], turnOf = {}, isHalf = {};
     // الحساب المربوط بعضو تاني مش بياخد دور، والحساب المستني تأكيد برضه
     // مش بياخد دور لحد ما الأدمن يقرر (يوافق أو يقول ده حد تاني).
     list = list.filter(function (m) { return !m.linkedTo && !m.claimTo; });
     list.forEach(function (m) { byId[m.id] = m; });
-    // العضو ده تابع لمين؟ (لازم partner بيشاور على عضو موجود، وهو نفسه مش
-    // تابع لحد، ومش هو نفسه: مفيش سلاسل)
-    function anchorOf(m) {
-      if (!m.partner || m.partner === m.id) return null;
-      var a = byId[m.partner];
-      if (!a || a.partner) return null;
-      return a;
-    }
+    list.forEach(function (m) { isHalf[m.id] = anchorIdsOf(m).length > 0; });
+    // صاحب الدور = عضو مش شريك في دور حد تاني (مفيش سلاسل)
     list.forEach(function (m) {
-      if (anchorOf(m)) return;              // ده هيلحق بدور حد تاني
+      if (isHalf[m.id]) return;
       var t = { anchor: m, members: [m] };
-      out.push(t); turnOf[m.id] = t;
+      out.push(t); turnOf[m.id] = [t];
     });
+    // الشريك بيلحق بدور اللي هو شريك فيه. ممكن يبقى شريك في أكتر من دور.
     list.forEach(function (m) {
-      var a = anchorOf(m);
-      if (!a) return;
-      var t = turnOf[a.id];
-      if (t && t.members.length < 2) { t.members.push(m); turnOf[m.id] = t; }
-      else { var own = { anchor: m, members: [m] }; out.push(own); turnOf[m.id] = own; }
+      if (!isHalf[m.id]) return;
+      var ids = anchorIdsOf(m), placed = 0;
+      ids.forEach(function (id) {
+        var a = byId[id];
+        if (!a || isHalf[a.id]) return;
+        var t = turnOf[a.id] && turnOf[a.id][0];
+        if (t && t.members.length < 2) {
+          t.members.push(m);
+          if (!turnOf[m.id]) turnOf[m.id] = [];
+          if (turnOf[m.id].indexOf(t) < 0) turnOf[m.id].push(t);
+          placed++;
+        }
+      });
+      // شريك من غير دور صالح: يبقى له دور لوحده (زي الأول)
+      if (!placed) { var own = { anchor: m, members: [m] }; out.push(own); turnOf[m.id] = [own]; }
     });
     out.sort(function (x, y) { return list.indexOf(x.anchor) - list.indexOf(y.anchor); });
     turnsCache = out; turnsSig = sig;
+    return out;
+  }
+  function turnsOfMember(id) {
+    var ts = turns(), out = [], i, j;
+    for (i = 0; i < ts.length; i++) {
+      for (j = 0; j < ts[i].members.length; j++) if (ts[i].members[j].id === id) out.push(ts[i]);
+    }
     return out;
   }
   function turnCount() { return turns().length; }
@@ -394,6 +418,11 @@
   function memberMonth(id) {
     var i = turnIndex(id);
     return i < 0 ? null : ymAdd(startKey(), i);
+  }
+  // كل شهور العضو: واحد في العادي، واتنين لو هو نص في دورين.
+  function memberMonths(id) {
+    var ts = turns();
+    return turnsOfMember(id).map(function (t) { return ymAdd(startKey(), ts.indexOf(t)); });
   }
   function collectorTurn(monthKey) {
     var ts = turns(), i = ymDiff(startKey(), monthKey);
@@ -533,13 +562,26 @@
     }
     return false;
   }
+  // التغطية جوه دور معين: العضو دفع بنفسه، أو صاحب الدور ده سجّل نصيبه.
+  // مهم لو العضو نص في أكتر من دور: تغطية دور ماتغطيش الدور التاني.
+  function isCoveredIn(monthKey, t, m) {
+    if (isPaidOwn(monthKey, m.id)) return true;
+    if (!t || t.anchor.id === m.id) return false;
+    var list = idsOf(t.anchor.id), i, a;
+    for (i = 0; i < list.length; i++) {
+      a = paidMap(monthKey)[list[i]];
+      if (a && a.coversPartner) return true;
+    }
+    return false;
+  }
   function isCovered(monthKey, id) {
     if (isPaidOwn(monthKey, id)) return true;
-    var m = memberById(id);
-    if (m && m.partner) {
-      var list = idsOf(m.partner), i, a;
-      for (i = 0; i < list.length; i++) {
-        a = paidMap(monthKey)[list[i]];
+    var ts = turnsOfMember(id), i, j, list, a;
+    for (i = 0; i < ts.length; i++) {
+      if (ts[i].anchor.id === id) continue;
+      list = idsOf(ts[i].anchor.id);
+      for (j = 0; j < list.length; j++) {
+        a = paidMap(monthKey)[list[j]];
         if (a && a.coversPartner) return true;
       }
     }
@@ -550,7 +592,12 @@
   function exemptTurn(monthKey) {
     var t = collectorTurn(monthKey), paid = false;
     if (!t) return null;
-    t.members.forEach(function (m) { if (isPaidOwn(monthKey, m.id)) paid = true; });
+    t.members.forEach(function (m) {
+      // نص في أكتر من دور: ممكن يكون دفع نصيبه في الدور التاني، فده مش
+      // معناه إنه دفع شهره هو. القاعدة القديمة للبيانات القديمة بس.
+      if (turnsOfMember(m.id).length > 1) return;
+      if (isPaidOwn(monthKey, m.id)) paid = true;
+    });
     return paid ? null : t;
   }
   function payersCount(monthKey) { return Math.max(0, turnCount() - (exemptTurn(monthKey) ? 1 : 0)); }
@@ -560,7 +607,7 @@
     turns().forEach(function (t) {
       if (t === ex) return;
       var all = true;
-      t.members.forEach(function (m) { if (!isCovered(monthKey, m.id)) all = false; });
+      t.members.forEach(function (m) { if (!isCoveredIn(monthKey, t, m)) all = false; });
       if (all) n++;
     });
     return n;
@@ -573,7 +620,7 @@
     turns().forEach(function (t) {
       if (t === ex) return;
       var n = 0;
-      t.members.forEach(function (m) { if (isCovered(monthKey, m.id)) n++; });
+      t.members.forEach(function (m) { if (isCoveredIn(monthKey, t, m)) n++; });
       total += (n / t.members.length) * amount();
     });
     return total;
@@ -584,13 +631,18 @@
     return null;
   }
   // الشهور اللي المفروض العضو يدفع فيها (شهر دوره مش منهم)
+  // نصيب العضو في الشهر: نص المبلغ عن كل دور فيه مش بيقبض الشهر ده.
+  // دور واحد = المبلغ كامل، ونص في دورين = نص المبلغ عن كل واحد.
+  function shareOf(id, monthKey) {
+    var ex = exemptTurn(monthKey), total = 0;
+    turnsOfMember(id).forEach(function (t) {
+      if (t === ex) return;
+      total += amount() / Math.max(1, t.members.length);
+    });
+    return total;
+  }
   function owedMonthsFor(id) {
-    return circleMonths().filter(function (k) {
-      var ex = exemptTurn(k), inside = false;
-      if (!ex) return true;
-      ex.members.forEach(function (m) { if (m.id === id) inside = true; });
-      return !inside;
-    }).length;
+    return circleMonths().filter(function (k) { return shareOf(id, k) > 0; }).length;
   }
   function paidMonthsFor(id) {
     var n = 0;
@@ -807,35 +859,51 @@
   /* الدمج: العضو التاني بيتكتب على مستنده partner = العضو الأساسي.
      الـRules بتسمح للأدمن بالحقل ده بس (partner) في جمعيته هو.
      وبنسجّب عدد الأدوار على عدد الأدوار الفعلي عشان الشهور تفضل مظبوطة. */
-  function linkPartner(anchorUid, partnerUid, cb) {
-    if (!isAdmin()) { if (cb) cb(new Error('الدمج للأدمن بس.')); return; }
+  // الأدمن بيحط العضو نص في دور حد تاني. ينفع يبقى نص في أكتر من دور،
+  // ولو كان ليه دور لوحده بيتشال (عشان يبقى نص وبس). مفيش حاجة بتحصل لوحدها.
+  function addShare(memberId, anchorId, cb) {
     if (!S.code || !S.uid) return;
+    if (!isAdmin()) { if (cb) cb(new Error('الدمج للأدمن بس.')); return; }
+    var m = memberById(memberId), a = memberById(anchorId);
+    if (!m || !a || m.id === a.id) { if (cb) cb(new Error('اختار عضو ودور صح.')); return; }
+    if (anchorIdsOf(m).indexOf(anchorId) >= 0) { if (cb) cb(null); return; }
+    var wasAnchor = anchorIdsOf(m).length === 0;
     var after = Math.max(2, turnCount() - 1);
     setBusy(true);
-    db.collection('circles').doc(S.code).collection('members').doc(partnerUid)
-      .set({ partner: anchorUid }, { merge: true })
+    db.collection('circles').doc(S.code).collection('members').doc(memberId)
+      .set({ partners: firebase.firestore.FieldValue.arrayUnion(anchorId) }, { merge: true })
       .then(function () {
-        if (count() > after) return db.collection('circles').doc(S.code).update({ count: after });
+        if (wasAnchor && count() > after) return db.collection('circles').doc(S.code).update({ count: after });
         return null;
       })
       .then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
-  // فك الدمج: العضو يرجع دوره لوحده في آخر الترتيب، والشهور تزيد واحد.
-  function unlinkPartner(uid, cb) {
+  // شيل نص واحد بس. لو ده آخر نص، العضو يرجع له دور لوحده في آخر الترتيب.
+  function removeShare(memberId, anchorId, cb) {
     if (!S.code || !S.uid) return;
     if (!isAdmin()) { if (cb) cb(new Error('فك الدمج للأدمن بس.')); return; }
+    var m = memberById(memberId);
+    if (!m) { if (cb) cb(new Error('مفيش عضو.')); return; }
+    var ids = anchorIdsOf(m);
+    if (!anchorId) anchorId = ids[0];
+    if (!anchorId) { if (cb) cb(null); return; }
+    var last = ids.length <= 1;
     var after = turnCount() + 1;
+    var patch = { partners: firebase.firestore.FieldValue.arrayRemove(anchorId) };
+    if (m.partner === anchorId) patch.partner = '';
     setBusy(true);
-    db.collection('circles').doc(S.code).collection('members').doc(uid)
-      .set({ partner: '' }, { merge: true })
+    db.collection('circles').doc(S.code).collection('members').doc(memberId)
+      .set(patch, { merge: true })
       .then(function () {
-        if (count() < after && after <= 30) return db.collection('circles').doc(S.code).update({ count: after });
+        if (last && count() < after && after <= 30) return db.collection('circles').doc(S.code).update({ count: after });
         return null;
       })
       .then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
+  function linkPartner(anchorUid, partnerUid, cb) { addShare(partnerUid, anchorUid, cb); }
+  function unlinkPartner(uid, anchorId, cb) { removeShare(uid, anchorId, cb); }
   /* صاحب الدور بيسجّل نصيب شريكه على مستنده هو (coversPartner)، من غير ما
      حد يكتب على مستند حد تاني. الصورة بتروح dataUrl2 على نفس المستند. */
   function coverPartner(monthKey, on, cb) {
@@ -1130,7 +1198,7 @@
     savedList: savedList, saveCircle: saveCircle, dropCircle: dropCircle, lastOpened: lastOpened,
     C: C, amount: amount, count: count, monthsCount: monthsCount, startKey: startKey, lastKey: lastKey,
     slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
-    turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, collectorTurn: collectorTurn,
+    turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, turnsOfMember: turnsOfMember, anchorIdsOf: anchorIdsOf, collectorTurn: collectorTurn,
     turnNames: turnNames, isCovered: isCovered, isPaidOwn: isPaidOwn, exemptTurn: exemptTurn, paidTurns: paidTurns,
     idsOf: idsOf, isLinked: isLinked, isPendingClaim: isPendingClaim, selfDoc: selfDoc,
     matchOf: matchOf, tryClaim: tryClaim, armClaimCheck: armClaimCheck, pendingClaims: pendingClaims,
@@ -1138,12 +1206,12 @@
     rejectClaim: rejectClaim, unlinkIdentity: unlinkIdentity,
     collectedAmount: collectedAmount, payOf: payOf, receiptRef: receiptRef,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
-    memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
+    memberMonth: memberMonth, memberMonths: memberMonths, shareOf: shareOf, collectorOf: collectorOf, me: me, paidMap: paidMap,
     paidCount: paidCount, payersCount: payersCount,
     owedMonthsFor: owedMonthsFor, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
     saveSettings: saveSettings, saveMe: saveMe, linkPartner: linkPartner, unlinkPartner: unlinkPartner,
-    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember,
+    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember, addShare: addShare, removeShare: removeShare,
     uploadReceiptFor: function (f, m, sl, cb, who) { uploadReceipt(f, m, sl, cb, who); }, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
@@ -1473,13 +1541,37 @@
   function myPayCard(monthKey) {
     var m = G.me();
     if (!m) return '';
-    var t = G.turnOfMember(S.uid);
+    var myTurns = G.turnsOfMember(S.uid);
+    var t = myTurns[0] || null;
     var partner = null;
     if (t) t.members.forEach(function (x) { if (x.id !== S.uid) partner = x; });
-    var share = partner ? G.amount() / 2 : G.amount();
+    var share = G.shareOf(S.uid, monthKey);
     var ex = G.exemptTurn(monthKey);
 
-    if (ex && t === ex) {
+    // نص في أكتر من دور: بطاقة واحدة، ونصيبه بيتجمع من الأدوار اللي مش بتقبض.
+    if (myTurns.length > 1) {
+      var mineMulti = G.isPaidOwn(monthKey, S.uid);
+      var rows = myTurns.map(function (tt) {
+        var mk2 = ymAdd(G.startKey(), G.turns().indexOf(tt));
+        var other = null;
+        tt.members.forEach(function (x) { if (x.id !== S.uid) other = x; });
+        return '<div class="mdet-row"><span>' + ymLabel(mk2) + '</span><b>' +
+          (G.exemptTurn(mk2) === tt ? 'بتقبض' : (other ? 'مع ' + esc(firstName(other.name)) : '—')) + '</b></div>';
+      }).join('');
+      return '<div class="card">' +
+        '<div class="hrow"><span>نصيبك الشهر ده</span><b class="accent">' + moneyS(share) + ' ج</b></div>' +
+        '<div class="pair-note">انت في نصين: بتدفع نص المبلغ عن كل دور، وبتاخد نص قبض الشهر في كل واحد.</div>' +
+        rows +
+        (share > 0
+          ? '<div style="margin-top:12px"><div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
+            '<b class="' + (mineMulti ? 'good' : 'warn') + '">' + (mineMulti ? 'متسجل ✓' : 'لسه') + '</b></div>' +
+            paySlot(monthKey, m, { mine: true, toggleAct: 'toggle-me', canUpload: true, uploadSlot: 1, note: 'نصيبك ' + moneyS(share) + ' ج' }) +
+            '</div>'
+          : '<div class="pair-note" style="margin-top:10px">الشهر ده بتقبض، مش مطلوب منك دفع.</div>') +
+        '</div>';
+    }
+
+    if (!(share > 0)) {
       return '<div class="card card--note"><b>' + (partner ? 'انتو الاتنين أصحاب الدور الشهر ده.' : 'انت صاحب الدور الشهر ده.') + '</b><br>' +
         'مش مطلوب منكو دفع، والباقيين بيحوّلوا ليكو.</div>';
     }
@@ -1760,7 +1852,9 @@
       var mine = m.id === S.uid;
       var inShared = t && t.members.length > 1;
       var an = m.partner ? G.memberById(m.partner) : null;
-      var tag = m.ghost ? 'بدون حساب'
+      var mks = G.memberMonths(m.id);
+      var tag = mks.length > 1 ? 'نصين'
+        : m.ghost ? 'بدون حساب'
         : m.linkedTo ? 'حساب تاني لـ ' + firstName((G.memberById(m.linkedTo) || {}).name || '—')
         : (m.claimTo ? 'مستني تأكيد'
         : (an ? 'في دور ' + firstName(an.name) : (inShared ? 'دور مشترك' : (G.isPair(m) ? 'دور فيه شخصين' : ''))));
@@ -1768,10 +1862,11 @@
       html += '<div class="mcard" data-act="open-member" data-id="' + m.id + '">' +
         '<div class="mcard-top"><span class="mcard-name">' + esc(G.slotNames(m)) + (mine ? ' (انت)' : '') +
         (tag ? ' <span class="tag">' + esc(tag) + '</span>' : '') + '</span>' +
-        '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
-        (mk === S.month ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده')
+        '<span class="mcard-turn"' + (mks.indexOf(S.month) >= 0 ? ' data-now="1"' : '') + '>' +
+        (mks.indexOf(S.month) >= 0 ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده')
+          : (mks.length > 1 ? 'نصين: ' + mks.map(function (k) { return ymName(k); }).join(' و ')
           : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4))
-          : (m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—')))) + '</span></div>' +
+          : (m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—'))))) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
@@ -1904,10 +1999,16 @@
     var t = G.turnOfMember(m.id);
     var shared = !!(t && t.members.length > 1);
     var mk = G.memberMonth(m.id);
-    var share = shared ? G.amount() / 2 : G.amount();
+    var mks = G.memberMonths(m.id);
+    var multi = mks.length > 1;
+    var share = G.amount() / Math.max(1, t ? t.members.length : 1);
     var paidN = G.paidMonthsFor(m.id);
-    var total = share * G.owedMonthsFor(m.id);
-    var paidAmt = paidN * share;
+    var total = 0, paidAmt = 0;
+    G.circleMonths().forEach(function (k) {
+      var sh = G.shareOf(m.id, k);
+      total += sh;
+      if (G.isCovered(k, m.id)) paidAmt += sh;
+    });
     var an = m.partner ? G.memberById(m.partner) : null;
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
       '<h2 class="page-title">' + esc(G.slotNames(m)) + '</h2>' + banner();
@@ -1917,15 +2018,14 @@
       '<div class="mdet-row"><span>فاضل عليه</span><b class="' + (total - paidAmt > 0 ? 'warn' : 'good') + '">' +
         (total - paidAmt > 0 ? moneyS(total - paidAmt) + ' ج' : 'خلص') + '</b></div>' +
       '<div class="mdet-row"><span>إجمالي عليه</span><b>' + moneyS(total) + ' ج</b></div>' +
-      (shared ? '<div class="mdet-row"><span>نصيبه في الشهر</span><b>' + moneyS(share) + ' ج</b></div>' : '') +
-      '<div class="mdet-row"><span>دوره</span><b>' + (mk ? ymLabel(mk) : '—') + '</b></div>' +
-      (function () {
-        if (an) return '<div class="mdet-row"><span>دور مشترك مع</span><b>' + esc(an.name) + '</b></div>';
-        if (!shared) return '';
-        var other = null;
-        t.members.forEach(function (x) { if (x.id !== m.id) other = x; });
-        return other ? '<div class="mdet-row"><span>دور مشترك مع</span><b>' + esc(other.name) + '</b></div>' : '';
-      })() +
+      (multi ? '<div class="mdet-row"><span>نصيبه في كل دور</span><b>' + moneyS(G.amount() / 2) + ' ج</b></div>'
+        : (shared ? '<div class="mdet-row"><span>نصيبه في الشهر</span><b>' + moneyS(share) + ' ج</b></div>' : '')) +
+      '<div class="mdet-row"><span>' + (multi ? 'نصين في' : 'دوره') + '</span><b>' +
+        (mks.length ? mks.map(function (k) { return ymLabel(k); }).join(' و ') : '—') + '</b></div>' +
+      G.turnsOfMember(m.id).map(function (tt) {
+        if (tt.anchor.id === m.id) return '';
+        return '<div class="mdet-row"><span>دور مشترك مع</span><b>' + esc(tt.anchor.name) + '</b></div>';
+      }).join('') +
       G.slotPeople(m).map(function (p) {
         return '<div class="mdet-row"><span>انستاباي' + (G.slotPeople(m).length > 1 ? ' · ' + esc(p.name) : '') + '</span><b class="phone">' + esc(p.phone || '—') + '</b></div>';
       }).join('') +
@@ -1956,24 +2056,31 @@
 
     // الأدمن بس: الدمج وفكه. الـRules بتسمحله بحقل partner بس.
     if (G.isAdmin()) {
-      if (m.partner) {
-        html += '<h3 class="sec-title">دور مشترك</h3><div class="card">' +
-          '<div class="hrow"><span>في دور</span><b>' + esc(an ? an.name : '—') + '</b></div>' +
-          '<div class="btn-row" style="margin-top:12px">' +
-          '<button class="btn btn--ghost btn--small" data-act="unlink-partner" data-id="' + m.id + '">شيله من الدور</button>' +
-          '</div></div>';
-      } else if (!shared) {
-        var cands = G.turns().filter(function (t2) { return t2.members.length < 2 && t2.anchor.id !== m.id; });
-        if (cands.length && G.turnCount() > 2) {
-          html += '<h3 class="sec-title">حطّه في دور حد تاني</h3><div class="card">' +
-            '<span class="hint">هيتحط في نفس دور اللي تختاره، والدور ده يبقى فيه اتنين بيتقاسموا الحصة والقبض.</span>' +
-            '<div class="months" style="margin-top:10px">' +
-            cands.map(function (t2) {
-              var cmk = G.memberMonth(t2.anchor.id);
-              return '<button class="mon" data-act="link-partner" data-id="' + m.id + '" data-anchor="' + t2.anchor.id + '">' +
-                esc(t2.anchor.name) + (cmk ? ' · ' + ymName(cmk) : '') + '</button>';
-            }).join('') + '</div></div>';
-        }
+      var anchors = G.turnsOfMember(m.id).filter(function (tt) { return tt.anchor.id !== m.id; });
+      if (anchors.length) {
+        html += '<h3 class="sec-title">أدوار مشتركة</h3><div class="card">' +
+          anchors.map(function (tt) {
+            var cmk2 = G.memberMonth(tt.anchor.id);
+            return '<div class="hrow"><span>' + esc(tt.anchor.name) + (cmk2 ? ' · ' + ymName(cmk2) : '') + '</span>' +
+              '<button class="btn btn--ghost btn--small" data-act="unlink-partner" data-id="' + m.id + '" data-anchor="' + tt.anchor.id + '">شيله</button></div>';
+          }).join('') +
+          '<div class="pair-note">كل دور فيه نص: بيدفع نص المبلغ في الشهور العادية، وبياخد نص قبض الشهر في دوره.</div></div>';
+      }
+      var cands = G.turns().filter(function (t2) {
+        if (t2.members.length >= 2) return false;
+        if (t2.anchor.id === m.id) return false;
+        return !t2.members.some(function (x) { return x.id === m.id; });
+      });
+      if (cands.length && G.turnCount() > 2) {
+        html += '<h3 class="sec-title">' + (anchors.length ? 'حطّه في دور تاني كمان' : 'حطّه في دور حد تاني') + '</h3><div class="card">' +
+          '<span class="hint">هيتحط في نفس دور اللي تختاره، والدور ده يبقى فيه اتنين بيتقاسموا الحصة والقبض.' +
+          (anchors.length ? '' : ' ودوره الحالي هيتشال، عشان يبقى نص وبس.') + '</span>' +
+          '<div class="months" style="margin-top:10px">' +
+          cands.map(function (t2) {
+            var cmk = G.memberMonth(t2.anchor.id);
+            return '<button class="mon" data-act="link-partner" data-id="' + m.id + '" data-anchor="' + t2.anchor.id + '">' +
+              esc(t2.anchor.name) + (cmk ? ' · ' + ymName(cmk) : '') + '</button>';
+          }).join('') + '</div></div>';
       }
     }
 
@@ -2252,7 +2359,7 @@
 
     if (act === 'save-me') { doSaveMe(); return; }
     if (act === 'link-partner') { if (!G.isAdmin()) return; askLink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
-    if (act === 'unlink-partner') { if (!G.isAdmin()) return; askUnlink(el.getAttribute('data-id')); return; }
+    if (act === 'unlink-partner') { if (!G.isAdmin()) return; askUnlink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
     if (act === 'cover') {
       var cMonth = el.getAttribute('data-month'), cOn = el.getAttribute('data-on') === '1';
       G.coverPartner(cMonth, cOn, function (err) {
@@ -2392,15 +2499,17 @@
     render();
   }
 
-  function askUnlink(id) {
-    var m = G.memberById(id);
+  function askUnlink(id, anchorId) {
+    var m = G.memberById(id), a = anchorId ? G.memberById(anchorId) : null;
+    var rest = m ? G.anchorIdsOf(m).length - 1 : 0;
     S.page = {
       type: 'confirm', title: 'فك الدور المشترك',
-      text: (m ? m.name : '') + ' هيرجع له دور لوحده في آخر الترتيب، وعدد الشهور هيزيد واحد.',
+      text: (m ? m.name : '') + (a ? ' هيتشال من دور ' + a.name : ' هيرجع له دور لوحده في آخر الترتيب') +
+        (rest > 0 ? '، ويفضل نص في ' + ar(rest) + ' دور تاني.' : '، ويرجع له دور لوحده في آخر الترتيب، وعدد الشهور هيزيد واحد.'),
       ok: 'افك'
     };
     pending = function () {
-      G.unlinkPartner(id, function (err) {
+      G.unlinkPartner(id, anchorId, function (err) {
         if (err) {
           S.err = err.code === 'permission-denied'
             ? 'مش مسموح لسه: لازم تحدّث الـRules في Firebase الأول.'

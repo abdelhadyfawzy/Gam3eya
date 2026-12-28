@@ -108,6 +108,20 @@ service cloud.firestore {
       // مسح الجمعية: الأدمن بس.
       allow delete: if signedIn() && resource.data.adminUid == request.auth.uid;
 
+    // الأدمن بيحط العضو نص في أكتر من دور: ليستة أرقام أعضاء، ٣ بالكتير.
+    function partnersOnly(code, uid) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partners'])
+        && request.resource.data.partners is list
+        && request.resource.data.partners.size() <= 3
+        && request.resource.data.partners.toSet().size() == request.resource.data.partners.size()
+        && (request.resource.data.partners.size() == 0
+            || (request.resource.data.partners[0] is string && request.resource.data.partners[0].size() <= 40))
+        && (request.resource.data.partners.size() < 2
+            || (request.resource.data.partners[1] is string && request.resource.data.partners[1].size() <= 40))
+        && (request.resource.data.partners.size() < 3
+            || (request.resource.data.partners[2] is string && request.resource.data.partners[2].size() <= 40));
+    }
+
       match /members/{uid} {
         // الأعضاء بس. الاستثناء الوحيد: أي حد داخل يقدر يقرا مستنده هو،
         // عشان التطبيق يعرف إذا كان عضو بالفعل قبل ما ينضم.
@@ -138,6 +152,14 @@ service cloud.firestore {
             && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['claimTo'])
                 || claimOk(code, uid, request.resource.data.claimTo)))
           || (isAdmin(code) && (partnerOnly(code, uid) || linkOnly(code, uid) || claimClear(code, uid)))
+          // الأدمن يحط العضو نص في دور تاني (أو أكتر)، ويشيل نص.
+          || (isAdmin(code) && partnersOnly(code, uid))
+          // شيل نص قديم مكتوب في partner مع تنضيف partners في نفس الكتابة.
+          || (isAdmin(code)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partner', 'partners'])
+              && request.resource.data.partner == ''
+              && request.resource.data.partners is list
+              && request.resource.data.partners.size() <= 3)
           // الأدمن يعدّل اسم/رقم عضو من غير حساب
           || (isAdmin(code) && isGhost(code, uid)
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone'])
