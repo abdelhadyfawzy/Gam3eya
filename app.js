@@ -117,6 +117,7 @@
   var app = document.getElementById('app');
   var db = null, auth = null;
   var unsubs = [];
+  var checkClaimOnLoad = false;
 
   function cfg() { return window.firebaseConfig || {}; }
   function cfgReady() {
@@ -200,9 +201,11 @@
         // name2 / phone2: من النسخة القديمة، بنقراهم للتوافق بس.
         return { id: d.id, name: v.name || '', phone: v.phone || '',
                  partner: v.partner || '', name2: v.name2 || '', phone2: v.phone2 || '',
+                 linkedTo: v.linkedTo || '', claimTo: v.claimTo || '',
                  joinedAt: v.joinedAt || null };
       });
       patchEntry(code, { members: q.size }); // عشان العدد في الليستة يفضل صح
+      tryClaim();
       render();
     }, function (e) { S.conn = 'off'; S.err = friendly(e); render(); }));
 
@@ -334,13 +337,18 @@
   var turnsCache = null, turnsSig = '';
   function turnsSignature() {
     var s = '';
-    S.members.forEach(function (m) { s += m.id + ':' + (m.partner || '') + '|'; });
+    S.members.forEach(function (m) {
+      s += m.id + ':' + (m.partner || '') + ':' + (m.linkedTo || '') + ':' + (m.claimTo || '') + '|';
+    });
     return s + '#' + (C().order || []).join(',');
   }
   function turns() {
     var sig = turnsSignature();
     if (turnsCache && sig === turnsSig) return turnsCache;
     var list = orderedMembers(), byId = {}, out = [], turnOf = {};
+    // الحساب المربوط بعضو تاني مش بياخد دور، والحساب المستني تأكيد برضه
+    // مش بياخد دور لحد ما الأدمن يقرر (يوافق أو يقول ده حد تاني).
+    list = list.filter(function (m) { return !m.linkedTo && !m.claimTo; });
     list.forEach(function (m) { byId[m.id] = m; });
     // العضو ده تابع لمين؟ (لازم partner بيشاور على عضو موجود، وهو نفسه مش
     // تابع لحد، ومش هو نفسه: مفيش سلاسل)
@@ -399,9 +407,72 @@
   }
   function isAdmin() { return !!(S.circle && S.circle.adminUid && S.circle.adminUid === S.uid); }
   function me() {
+    var i, self = null;
+    for (i = 0; i < S.members.length; i++) if (S.members[i].id === S.uid) self = S.members[i];
+    if (!self) return null;
+    // حساب تاني مربوط بعضو قديم: بنشتغل على العضو الأساسي (نفس الدور والدفعات).
+    if (self.linkedTo) return memberById(self.linkedTo) || self;
+    return self;
+  }
+  // مستند العضو بتاع الجهاز ده نفسه (اللي بنكتب عليه بياناتي)
+  function selfDoc() {
     var i;
     for (i = 0; i < S.members.length; i++) if (S.members[i].id === S.uid) return S.members[i];
     return null;
+  }
+  // الحساب ده تابع لعضو تاني (نفس الشخص بجهاز جديد)
+  function isLinked() { var d = selfDoc(); return !!(d && d.linkedTo); }
+  // مطابقة الاسم أو الرقم مع عضو موجود (تلميح للأدمن، مش ربط تلقائي)
+  function matchOf(self) {
+    if (!self) return null;
+    var digits = function (v) { return String(v || '').replace(/[^0-9]/g, ''); };
+    var norm = function (v) { return String(v || '').trim().replace(/\s+/g, ' '); };
+    var phone = digits(self.phone), name = norm(self.name), out = null;
+    S.members.forEach(function (m) {
+      if (out || m.id === self.id || m.linkedTo || m.claimTo) return;
+      if (phone && digits(m.phone) === phone) { out = { m: m, by: 'phone' }; return; }
+      if (name && norm(m.name) === name) out = { m: m, by: 'name' };
+    });
+    return out;
+  }
+  // بعد الانضمام بس: لو الاسم أو الرقم مطابق لعضو موجود، بنعلّم الحساب
+  // الجديد بـ claimTo (تلميح للأدمن). مفيش ربط تلقائي ومفيش صلاحية.
+  function armClaimCheck() {
+    checkClaimOnLoad = true;
+    setTimeout(tryClaim, 0);
+    setTimeout(tryClaim, 700);
+  }
+  function tryClaim() {
+    if (!checkClaimOnLoad || !S.code) return;
+    var self = selfDoc();
+    if (!self) return;                       // الأعضاء لسه ما وصلوش
+    checkClaimOnLoad = false;
+    if (self.linkedTo || self.claimTo) return;
+    var hit = matchOf(self);
+    if (!hit) return;
+    db.collection('circles').doc(S.code).collection('members').doc(self.id)
+      .set({ claimTo: hit.m.id }, { merge: true }).catch(function () {});
+  }
+
+  function pendingClaims() {
+    var out = [];
+    S.members.forEach(function (m) {
+      if (m.claimTo && !m.linkedTo) out.push({ m: m, target: memberById(m.claimTo) });
+    });
+    return out;
+  }
+  // العضو ده مستني تأكيد الأدمن إنه نفس الشخص
+  function isPendingClaim(id) {
+    var m = memberById(id);
+    return !!(m && m.claimTo && !m.linkedTo);
+  }
+  // كل مستندات العضو: هو + أي حساب مربوط بيه
+  function idsOf(id) {
+    var out = [id];
+    S.members.forEach(function (m) {
+      if (m.id !== id && m.linkedTo === id) out.push(m.id);
+    });
+    return out;
   }
 
   /* اسم ورقم تاني على نفس المستند: ده من النسخة القديمة (قبل الأدوار
@@ -421,22 +492,39 @@
   function isPair(m) { return !!(m && m.name2); }
 
   function paidMap(monthKey) { return S.payments[monthKey] || {}; }
-  function payOf(monthKey, id) { return paidMap(monthKey)[id] || null; }
+  // دفعة الشهر للعضو: أي حساب من حساباته (هو أو حساب مربوط بيه) دفع.
+  function payOf(monthKey, id) {
+    var pm = paidMap(monthKey), list = idsOf(id), i;
+    for (i = 0; i < list.length; i++) if (pm[list[i]]) return pm[list[i]];
+    return null;
+  }
+  // كل دفعات العضو في الشهر (ممكن يكون دفع من جهازين)
+  function payDocs(monthKey, id) {
+    var pm = paidMap(monthKey), out = [];
+    idsOf(id).forEach(function (u) { if (pm[u]) out.push(pm[u]); });
+    return out;
+  }
   // العضو مغطّى في الشهر ده: عنده دفعة بنفسه، أو صاحب دوره سجّل نصيبه
   // (coversPartner على دفعة صاحب الدور).
   // العضو دفع بنفسه الشهر ده؟ coverOnly = مستند بيسجّل نصيب الشريك بس،
   // عشان صاحب الدور يقدر يسجّل شريكه ويرفع صورته قبل ما يدفع هو بنفسه.
   function isPaidOwn(monthKey, id) {
-    var p = paidMap(monthKey)[id];
-    return !!(p && !p.coverOnly);
+    var list = idsOf(id), i, p;
+    for (i = 0; i < list.length; i++) {
+      p = paidMap(monthKey)[list[i]];
+      if (p && !p.coverOnly) return true;
+    }
+    return false;
   }
   function isCovered(monthKey, id) {
-    var pm = paidMap(monthKey);
     if (isPaidOwn(monthKey, id)) return true;
     var m = memberById(id);
     if (m && m.partner) {
-      var a = pm[m.partner];
-      if (a && a.coversPartner) return true;
+      var list = idsOf(m.partner), i, a;
+      for (i = 0; i < list.length; i++) {
+        a = paidMap(monthKey)[list[i]];
+        if (a && a.coversPartner) return true;
+      }
     }
     return false;
   }
@@ -620,6 +708,38 @@
       if (e.code === 'gone') dropCircle(code);
       if (cb) cb(e);
     });
+  }
+
+  // الأدمن: تأكيد إن الحساب الجديد هو نفس العضو القديم
+  function approveClaim(uid, cb) {
+    var m = memberById(uid);
+    if (!isAdmin()) { if (cb) cb(new Error('تأكيد الحسابات للأدمن بس.')); return; }
+    if (!m || !m.claimTo) { if (cb) cb(new Error('مفيش طلب ربط.')); return; }
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(uid)
+      .set({ linkedTo: m.claimTo }, { merge: true })
+      .then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+  // الأدمن: ده حد تاني، يبقى عضو جديد بدور جديد
+  function rejectClaim(uid, cb) {
+    if (!isAdmin()) { if (cb) cb(new Error('ده للأدمن بس.')); return; }
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(uid)
+      .set({ claimTo: '' }, { merge: true })
+      .then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+  // الأدمن: فك الربط (الحساب يرجع عضو مستقل)
+  function unlinkIdentity(uid, cb) {
+    if (!isAdmin()) { if (cb) cb(new Error('فك الربط للأدمن بس.')); return; }
+    setBusy(true);
+    var ref = db.collection('circles').doc(S.code).collection('members').doc(uid);
+    // بنفك الربط وبعدها بنمسح الطلب، عشان يرجع عضو عادي بدور لوحده.
+    ref.set({ linkedTo: '' }, { merge: true })
+      .then(function () { return ref.set({ claimTo: '' }, { merge: true }); })
+      .then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
 
   function saveSettings(patch, cb) {
@@ -827,12 +947,13 @@
   /* صورة العضو في الشهر: صورته هو، أو صورة صاحب دوره لو هو مغطّى بيه
      (صورته بتتخزن في dataUrl2 على مستند صاحب الدور). */
   function receiptRef(monthKey, id) {
-    var m = memberById(id), pm = paidMap(monthKey);
+    var m = memberById(id), pm = paidMap(monthKey), list, i;
     if (!m) return null;
-    if (pm[id] && pm[id].hasReceipt) return { uid: id, slot: 1 };
+    list = idsOf(id);
+    for (i = 0; i < list.length; i++) if (pm[list[i]] && pm[list[i]].hasReceipt) return { uid: list[i], slot: 1 };
     if (m.partner) {
-      var a = pm[m.partner];
-      if (a && a.hasReceipt2) return { uid: m.partner, slot: 2 };
+      list = idsOf(m.partner);
+      for (i = 0; i < list.length; i++) if (pm[list[i]] && pm[list[i]].hasReceipt2) return { uid: list[i], slot: 2 };
     }
     return null;
   }
@@ -964,6 +1085,9 @@
     slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
     turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, collectorTurn: collectorTurn,
     turnNames: turnNames, isCovered: isCovered, isPaidOwn: isPaidOwn, exemptTurn: exemptTurn, paidTurns: paidTurns,
+    idsOf: idsOf, isLinked: isLinked, isPendingClaim: isPendingClaim, selfDoc: selfDoc,
+    matchOf: matchOf, tryClaim: tryClaim, armClaimCheck: armClaimCheck, pendingClaims: pendingClaims, approveClaim: approveClaim,
+    rejectClaim: rejectClaim, unlinkIdentity: unlinkIdentity,
     collectedAmount: collectedAmount, payOf: payOf, receiptRef: receiptRef,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
@@ -1469,6 +1593,18 @@
         codeCard() + sign();
     }
 
+    // حساب جديد مستني تأكيد الأدمن إنه نفس عضو قديم
+    var sd = G.selfDoc();
+    if (sd && sd.claimTo && !sd.linkedTo) {
+      var tg = G.memberById(sd.claimTo);
+      var samePhone = !!sd.phone && String(sd.phone).replace(/[^0-9]/g, '') === String(tg && tg.phone || '').replace(/[^0-9]/g, '');
+      return html + '<div class="card card--note"><b>حسابك مستني تأكيد الأدمن.</b><br>' +
+        'انت دخلت باسم ' + esc(sd.name) + '، وفيه عضو في الجمعية بنفس ' +
+        (samePhone ? 'رقم انستاباي' : 'الاسم') + (tg ? ' (' + esc(tg.name) + ')' : '') + '.<br>' +
+        'الأدمن لما يأكد إنك انت وهو، دورك ودفعاتك وصورك هترجع زي ما هي. متعملش جمعية جديدة ولا تدخل بكود تاني.' +
+        '</div>' + codeCard() + sign();
+    }
+
     var m = S.month;
     var started = ymDiff(G.startKey(), m) >= 0;
     var ended = ymDiff(G.lastKey(), m) > 0;
@@ -1520,6 +1656,26 @@
         '<div class="empty-cta"><button class="btn btn--small" data-act="fix-count">خلي عدد الشهور ' + ar(G.turnCount()) + '</button></div></div>';
     }
 
+    if (G.isAdmin()) {
+      var claims = G.pendingClaims();
+      if (claims.length) {
+        html += '<h3 class="sec-title">طلبات ربط</h3>';
+        claims.forEach(function (c) {
+          var tg = c.target;
+          var samePhone = !!c.m.phone && String(c.m.phone).replace(/[^0-9]/g, '') === String(tg && tg.phone || '').replace(/[^0-9]/g, '');
+          html += '<div class="card">' +
+            '<div class="hrow"><span>' + esc(c.m.name) + ' · ' + esc(c.m.phone || '—') + '</span>' +
+            '<b class="warn">مستني تأكيد</b></div>' +
+            '<div class="pair-note">دخل بحساب جديد بنفس ' + (samePhone ? 'رقم' : 'اسم') + ' ' +
+            esc(tg ? tg.name : '—') + '. لو ده هو، اربطه ويرجع لدوره ودفعاته.</div>' +
+            '<div class="btn-row" style="margin-top:10px">' +
+            '<button class="btn btn--small" data-act="approve-claim" data-id="' + c.m.id + '">اربطه بـ ' + esc(tg ? firstName(tg.name) : '—') + '</button>' +
+            '<button class="btn btn--ghost btn--small" data-act="reject-claim" data-id="' + c.m.id + '">ده حد تاني</button>' +
+            '</div></div>';
+        });
+      }
+    }
+
     if (!list.length) {
       html += '<div class="card card--note"><b>لسه مفيش حد.</b><br>ابعت الكود وهما يدخلوا لوحدهم.</div>';
     }
@@ -1535,13 +1691,17 @@
       var mine = m.id === S.uid;
       var inShared = t && t.members.length > 1;
       var an = m.partner ? G.memberById(m.partner) : null;
-      var tag = an ? 'في دور ' + firstName(an.name) : (inShared ? 'دور مشترك' : (G.isPair(m) ? 'دور فيه شخصين' : ''));
+      var tag = m.linkedTo ? 'حساب تاني لـ ' + firstName((G.memberById(m.linkedTo) || {}).name || '—')
+        : (m.claimTo ? 'مستني تأكيد'
+        : (an ? 'في دور ' + firstName(an.name) : (inShared ? 'دور مشترك' : (G.isPair(m) ? 'دور فيه شخصين' : ''))));
       // div مش button، عشان جواه زرار الإزالة (زرار جوه زرار مش صح)
       html += '<div class="mcard" data-act="open-member" data-id="' + m.id + '">' +
         '<div class="mcard-top"><span class="mcard-name">' + esc(G.slotNames(m)) + (mine ? ' (انت)' : '') +
         (tag ? ' <span class="tag">' + esc(tag) + '</span>' : '') + '</span>' +
         '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
-        (mk === S.month ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده') : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(ti + 1))) + '</span></div>' +
+        (mk === S.month ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده')
+          : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4))
+          : (m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—')))) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
@@ -1739,6 +1899,15 @@
       }
     }
 
+    if (m.linkedTo) {
+      var canon = G.memberById(m.linkedTo);
+      html += '<h3 class="sec-title">حساب تاني</h3><div class="card">' +
+        '<div class="hrow"><span>الحساب ده تابع لـ</span><b>' + esc(canon ? canon.name : '—') + '</b></div>' +
+        '<div class="pair-note">دور واحد ودفعات واحدة على الحسابين.</div>' +
+        (G.isAdmin() ? '<div class="btn-row" style="margin-top:10px">' +
+          '<button class="btn btn--ghost btn--small" data-act="unlink-identity" data-id="' + m.id + '">افصل الحساب</button></div>' : '') +
+        '</div>';
+    }
     if (G.isPair(m)) {
       html += '<div class="card card--note">الشخص التاني على نفس المستند من النسخة القديمة: ' + esc(m.name2) + '.</div>';
     }
@@ -1922,6 +2091,30 @@
     if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; S._top = true; render(); return; }
     if (act === 'order') { S.page = { type: 'order' }; render(); return; }
 
+    if (act === 'approve-claim') {
+      if (!G.isAdmin()) return;
+      G.approveClaim(el.getAttribute('data-id'), function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+        else { flash = 'اتربط بالعضو القديم'; render(); }
+      });
+      return;
+    }
+    if (act === 'reject-claim') {
+      if (!G.isAdmin()) return;
+      G.rejectClaim(el.getAttribute('data-id'), function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+        else { flash = 'اتسجل كعضو جديد'; render(); }
+      });
+      return;
+    }
+    if (act === 'unlink-identity') {
+      if (!G.isAdmin()) return;
+      G.unlinkIdentity(el.getAttribute('data-id'), function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+        else { flash = 'اتفك الربط'; render(); }
+      });
+      return;
+    }
     if (act === 'fix-count') {
       if (!G.isAdmin()) return;
       G.saveSettings({ count: G.turnCount() }, function (err) {
@@ -2028,6 +2221,7 @@
       }
       S.month = todayKey();
       S.joinMode = 'home';
+      if (!isCreate) G.armClaimCheck();
       flash = isCreate ? 'الجمعية اتعملت. الكود ' + code + ' — ابعته للأعضاء' : '';
       render();
     });

@@ -47,6 +47,33 @@ service cloud.firestore {
         );
     }
 
+    // حساب جديد بيدّعي إنه عضو قديم: claimTo = uid العضو اللي بيدّعي إنه هو.
+    // ده مجرد تلميح للأدمن، مش ربط ومش صلاحية. الأدمن هو اللي بيحط linkedTo.
+    function claimOk(code, uid, val) {
+      return val is string
+        && (val == ''
+            || (val != uid
+                && exists(/databases/$(database)/documents/circles/$(code)/members/$(val))
+                && !('linkedTo' in get(/databases/$(database)/documents/circles/$(code)/members/$(val)).data)));
+    }
+
+    // الأدمن بس: ربط الحساب الجديد بعضو قديم (linkedTo)، أو فك الربط.
+    // مفيش سلاسل: العضو الأساسي مايكونش هو نفسه مربوط بحساب تاني.
+    function linkOnly(code, uid) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedTo'])
+        && request.resource.data.linkedTo is string
+        && (request.resource.data.linkedTo == ''
+            || (request.resource.data.linkedTo != uid
+                && exists(/databases/$(database)/documents/circles/$(code)/members/$(request.resource.data.linkedTo))
+                && !('linkedTo' in get(/databases/$(database)/documents/circles/$(code)/members/$(request.resource.data.linkedTo)).data)));
+    }
+
+    // الأدمن بس: رفض طلب الربط (مسح claimTo).
+    function claimClear(code, uid) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimTo'])
+        && request.resource.data.claimTo == '';
+    }
+
     function validCircle(d, code) {
       return d.code == code
         && d.name is string && d.name.size() <= 40
@@ -83,15 +110,18 @@ service cloud.firestore {
         // إنشاء مستند العضو: لصاحبه بس. الأدمن مايعملش عضو لحد.
         allow create: if signedIn()
           && request.auth.uid == uid
-          && validMember(request.resource.data, uid);
+          && validMember(request.resource.data, uid)
+          && (!('claimTo' in request.resource.data) || claimOk(code, uid, request.resource.data.claimTo));
         // التعديل: صاحب المستند يعدّل بياناته هو بس (الاسم والرقم)،
         // أو الأدمن يحط العضو في دور حد تاني (partner) أو يفكها.
         // مفيش أي حقل تاني، ومفيش uid.
         allow update: if signedIn() && (
           (request.auth.uid == uid
             && validMember(request.resource.data, uid)
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'name2', 'phone2']))
-          || (isAdmin(code) && partnerOnly(code, uid))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'name2', 'phone2', 'claimTo'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['claimTo'])
+                || claimOk(code, uid, request.resource.data.claimTo)))
+          || (isAdmin(code) && (partnerOnly(code, uid) || linkOnly(code, uid) || claimClear(code, uid)))
         );
         // العضو يقدر يخرج بنفسه، والأدمن يقدر يشيل أي عضو.
         allow delete: if signedIn() && (request.auth.uid == uid || isAdmin(code));
