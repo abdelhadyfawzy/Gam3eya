@@ -26,6 +26,23 @@ service cloud.firestore {
         get(/databases/$(database)/documents/circles/$(code)).data.adminUid == request.auth.uid;
     }
 
+    // مستند العضو: صاحبه هو اللي بيكتب الاسم والرقم الأساسي.
+    function validMember(d, uid) {
+      return d.uid == uid
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 40
+        && d.phone is string && d.phone.size() <= 40;
+    }
+
+    // الأدمن بس: يغيّر name2/phone2 (الشخص التاني في نفس الدور) وخلاص.
+    // أي حقل تاني في التعديل ده بيترفض، وكذلك تغيير uid.
+    function partnerOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name2', 'phone2'])
+        && (!('name2' in request.resource.data)
+            || (request.resource.data.name2 is string && request.resource.data.name2.size() <= 40))
+        && (!('phone2' in request.resource.data)
+            || (request.resource.data.phone2 is string && request.resource.data.phone2.size() <= 40));
+    }
+
     function validCircle(d, code) {
       return d.code == code
         && d.name is string && d.name.size() <= 40
@@ -57,14 +74,16 @@ service cloud.firestore {
         // عشان التطبيق يعرف إذا كان عضو بالفعل قبل ما ينضم.
         allow get: if signedIn() && (isMember(code) || request.auth.uid == uid);
         allow list: if isMember(code);
-        allow create, update: if signedIn()
+        // إنشاء مستند العضو: لصاحبه بس. الأدمن مايعملش عضو لحد.
+        allow create: if signedIn()
           && request.auth.uid == uid
-          && request.resource.data.uid == uid
-          && request.resource.data.name is string
-          && request.resource.data.name.size() >= 2
-          && request.resource.data.name.size() <= 40
-          && request.resource.data.phone is string
-          && request.resource.data.phone.size() <= 40;
+          && validMember(request.resource.data, uid);
+        // التعديل: صاحب المستند يعدّل بياناته، أو الأدمن يعدّل الاسم والرقم
+        // التاني بس (الدور اللي فيه شخصين). مفيش أي حقل تاني، ومفيش uid.
+        allow update: if signedIn() && (
+          (request.auth.uid == uid && validMember(request.resource.data, uid))
+          || (isAdmin(code) && partnerOnly())
+        );
         // العضو يقدر يخرج بنفسه، والأدمن يقدر يشيل أي عضو.
         allow delete: if signedIn() && (request.auth.uid == uid || isAdmin(code));
       }

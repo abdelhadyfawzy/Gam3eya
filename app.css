@@ -937,3 +937,4 @@ a { color: var(--accent); }
 .pair-note { margin-top: 10px; font-size: 11.5px; line-height: 1.8; color: var(--ink-3); }
 .prow .receipt + .receipt { margin-inline-start: -6px; }
 .dot--2 { opacity: 0.85; }
+.m-amt-sub { display: block; font-size: 10px; font-weight: 700; color: var(--ink-3); margin-top: 2px; }
