@@ -202,6 +202,7 @@
         return { id: d.id, name: v.name || '', phone: v.phone || '',
                  partner: v.partner || '', name2: v.name2 || '', phone2: v.phone2 || '',
                  partners: (v.partners && v.partners.slice) ? v.partners.slice() : [],
+                 halfOnly: v.halfOnly === true,
                  linkedTo: v.linkedTo || '', claimTo: v.claimTo || '', ghost: !!v.ghost,
                  joinedAt: v.joinedAt || null };
       });
@@ -344,7 +345,7 @@
   function turnsSignature() {
     var s = '';
     S.members.forEach(function (m) {
-      s += m.id + ':' + (m.partner || '') + ':' + ((m.partners || []).join('+')) + ':' + (m.linkedTo || '') + ':' + (m.claimTo || '') + '|';
+      s += m.id + ':' + (m.partner || '') + ':' + ((m.partners || []).join('+')) + ':' + (m.halfOnly ? 'H' : '') + ':' + (m.linkedTo || '') + ':' + (m.claimTo || '') + '|';
     });
     return s + '#' + (C().order || []).join(',');
   }
@@ -359,38 +360,42 @@
     }
     return out.filter(function (x) { return x && x !== m.id; });
   }
+  // عضو نص بس (من غير دور خاص بيه). الأدمن هو اللي بيقرر ده، ولو مش مفعّل
+  // العضو بيحتفظ بدوره الكامل وبيبقى نص كمان في أدوار حد تاني.
+  // الخانة القديمة partner معناها نص بس، عشان الجمعيات القديمة ماتتغيرش.
+  function isHalfOnly(m) {
+    return !!(m && (m.halfOnly === true || m.partner));
+  }
   function turns() {
     var sig = turnsSignature();
     if (turnsCache && sig === turnsSig) return turnsCache;
-    var list = orderedMembers(), byId = {}, out = [], turnOf = {}, isHalf = {};
+    var list = orderedMembers(), byId = {}, out = [], turnOf = {};
     // الحساب المربوط بعضو تاني مش بياخد دور، والحساب المستني تأكيد برضه
     // مش بياخد دور لحد ما الأدمن يقرر (يوافق أو يقول ده حد تاني).
     list = list.filter(function (m) { return !m.linkedTo && !m.claimTo; });
     list.forEach(function (m) { byId[m.id] = m; });
-    list.forEach(function (m) { isHalf[m.id] = anchorIdsOf(m).length > 0; });
-    // صاحب الدور = عضو مش شريك في دور حد تاني (مفيش سلاسل)
+    // كل عضو ليه دوره، إلا اللي الأدمن خلاه نص وبس.
     list.forEach(function (m) {
-      if (isHalf[m.id]) return;
+      if (isHalfOnly(m) && anchorIdsOf(m).length) return;
       var t = { anchor: m, members: [m] };
       out.push(t); turnOf[m.id] = [t];
     });
-    // الشريك بيلحق بدور اللي هو شريك فيه. ممكن يبقى شريك في أكتر من دور.
+    // النص بيلحق بدور اللي هو شريك فيه، من غير ما دوره يتشال.
     list.forEach(function (m) {
-      if (!isHalf[m.id]) return;
-      var ids = anchorIdsOf(m), placed = 0;
+      var ids = anchorIdsOf(m);
       ids.forEach(function (id) {
         var a = byId[id];
-        if (!a || isHalf[a.id]) return;
-        var t = turnOf[a.id] && turnOf[a.id][0];
-        if (t && t.members.length < 2) {
-          t.members.push(m);
-          if (!turnOf[m.id]) turnOf[m.id] = [];
-          if (turnOf[m.id].indexOf(t) < 0) turnOf[m.id].push(t);
-          placed++;
-        }
+        if (!a) return;
+        if (anchorIdsOf(a).indexOf(m.id) >= 0) return;      // تبادل: مفيش
+        var t = turnOf[id] && turnOf[id][0];
+        if (!t || t.members.length >= 2) return;
+        if (t.members.indexOf(m) >= 0) return;
+        t.members.push(m);
+        if (!turnOf[m.id]) turnOf[m.id] = [];
+        if (turnOf[m.id].indexOf(t) < 0) turnOf[m.id].push(t);
       });
-      // شريك من غير دور صالح: يبقى له دور لوحده (زي الأول)
-      if (!placed) { var own = { anchor: m, members: [m] }; out.push(own); turnOf[m.id] = [own]; }
+      // نص من غير دور صالح: يبقى له دور لوحده
+      if (!turnOf[m.id]) { var own = { anchor: m, members: [m] }; out.push(own); turnOf[m.id] = [own]; }
     });
     out.sort(function (x, y) { return list.indexOf(x.anchor) - list.indexOf(y.anchor); });
     turnsCache = out; turnsSig = sig;
@@ -411,8 +416,14 @@
     }
     return null;
   }
+  // دوره هو: الدور اللي هو صاحبه (مش اللي هو نص فيه)
+  function ownTurnOf(id) {
+    var ts = turnsOfMember(id), i;
+    for (i = 0; i < ts.length; i++) if (ts[i].anchor.id === id) return ts[i];
+    return null;
+  }
   function turnIndex(id) {
-    var t = turnOfMember(id);
+    var t = ownTurnOf(id) || turnOfMember(id);
     return t ? turns().indexOf(t) : -1;
   }
   function memberMonth(id) {
@@ -867,15 +878,9 @@
     var m = memberById(memberId), a = memberById(anchorId);
     if (!m || !a || m.id === a.id) { if (cb) cb(new Error('اختار عضو ودور صح.')); return; }
     if (anchorIdsOf(m).indexOf(anchorId) >= 0) { if (cb) cb(null); return; }
-    var wasAnchor = anchorIdsOf(m).length === 0;
-    var after = Math.max(2, turnCount() - 1);
     setBusy(true);
     db.collection('circles').doc(S.code).collection('members').doc(memberId)
       .set({ partners: firebase.firestore.FieldValue.arrayUnion(anchorId) }, { merge: true })
-      .then(function () {
-        if (wasAnchor && count() > after) return db.collection('circles').doc(S.code).update({ count: after });
-        return null;
-      })
       .then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
@@ -888,15 +893,28 @@
     var ids = anchorIdsOf(m);
     if (!anchorId) anchorId = ids[0];
     if (!anchorId) { if (cb) cb(null); return; }
-    var last = ids.length <= 1;
-    var after = turnCount() + 1;
     var patch = { partners: firebase.firestore.FieldValue.arrayRemove(anchorId) };
     if (m.partner === anchorId) patch.partner = '';
     setBusy(true);
     db.collection('circles').doc(S.code).collection('members').doc(memberId)
       .set(patch, { merge: true })
+      .then(function () { setBusy(false); if (cb) cb(null); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+  // الأدمن يقرر: العضو يحتفظ بدوره الكامل وهو نص، ولا يبقى نص وبس.
+  function setHalfOnly(memberId, on, cb) {
+    if (!S.code || !S.uid) return;
+    if (!isAdmin()) { if (cb) cb(new Error('ده للأدمن بس.')); return; }
+    var m = memberById(memberId);
+    if (!m) { if (cb) cb(new Error('مفيش عضو.')); return; }
+    if (!anchorIdsOf(m).length) { if (cb) cb(new Error('مالوش نص، مفيش حاجة تتشال.')); return; }
+    var after = on ? Math.max(2, turnCount() - 1) : turnCount() + 1;
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(memberId)
+      .set({ halfOnly: !!on }, { merge: true })
       .then(function () {
-        if (last && count() < after && after <= 30) return db.collection('circles').doc(S.code).update({ count: after });
+        if (on && count() > after) return db.collection('circles').doc(S.code).update({ count: after });
+        if (!on && count() < after && after <= 30) return db.collection('circles').doc(S.code).update({ count: after });
         return null;
       })
       .then(function () { setBusy(false); if (cb) cb(null); })
@@ -1062,13 +1080,20 @@
   /* صورة العضو في الشهر: صورته هو، أو صورة صاحب دوره لو هو مغطّى بيه
      (صورته بتتخزن في dataUrl2 على مستند صاحب الدور). */
   function receiptRef(monthKey, id) {
-    var m = memberById(id), pm = paidMap(monthKey), list, i;
-    if (!m) return null;
+    var pm = paidMap(monthKey), list, i, ts, j, k, au;
+    if (!memberById(id)) return null;
     list = idsOf(id);
     for (i = 0; i < list.length; i++) if (pm[list[i]] && pm[list[i]].hasReceipt) return { uid: list[i], slot: 1 };
-    if (m.partner) {
-      list = idsOf(m.partner);
-      for (i = 0; i < list.length; i++) if (pm[list[i]] && pm[list[i]].hasReceipt2) return { uid: list[i], slot: 2 };
+    // صورة النص بتتخزن على مستند صاحب الدور (slot 2)، والعضو ينفع يبقى نص
+    // في أكتر من دور، فبندور في كل أدواره.
+    ts = turnsOfMember(id);
+    for (j = 0; j < ts.length; j++) {
+      if (ts[j].anchor.id === id) continue;
+      list = idsOf(ts[j].anchor.id);
+      for (k = 0; k < list.length; k++) {
+        au = pm[list[k]];
+        if (au && au.hasReceipt2) return { uid: list[k], slot: 2 };
+      }
     }
     return null;
   }
@@ -1198,7 +1223,7 @@
     savedList: savedList, saveCircle: saveCircle, dropCircle: dropCircle, lastOpened: lastOpened,
     C: C, amount: amount, count: count, monthsCount: monthsCount, startKey: startKey, lastKey: lastKey,
     slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
-    turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, turnsOfMember: turnsOfMember, anchorIdsOf: anchorIdsOf, collectorTurn: collectorTurn,
+    turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, turnsOfMember: turnsOfMember, anchorIdsOf: anchorIdsOf, isHalfOnly: isHalfOnly, ownTurnOf: ownTurnOf, collectorTurn: collectorTurn,
     turnNames: turnNames, isCovered: isCovered, isPaidOwn: isPaidOwn, exemptTurn: exemptTurn, paidTurns: paidTurns,
     idsOf: idsOf, isLinked: isLinked, isPendingClaim: isPendingClaim, selfDoc: selfDoc,
     matchOf: matchOf, tryClaim: tryClaim, armClaimCheck: armClaimCheck, pendingClaims: pendingClaims,
@@ -1211,7 +1236,7 @@
     owedMonthsFor: owedMonthsFor, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
     saveSettings: saveSettings, saveMe: saveMe, linkPartner: linkPartner, unlinkPartner: unlinkPartner,
-    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember, addShare: addShare, removeShare: removeShare,
+    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember, addShare: addShare, removeShare: removeShare, setHalfOnly: setHalfOnly,
     uploadReceiptFor: function (f, m, sl, cb, who) { uploadReceipt(f, m, sl, cb, who); }, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
@@ -1560,7 +1585,9 @@
       }).join('');
       return '<div class="card">' +
         '<div class="hrow"><span>نصيبك الشهر ده</span><b class="accent">' + moneyS(share) + ' ج</b></div>' +
-        '<div class="pair-note">انت في نصين: بتدفع نص المبلغ عن كل دور، وبتاخد نص قبض الشهر في كل واحد.</div>' +
+        '<div class="pair-note">' + (myTurns.some(function (x) { return x.anchor.id === S.uid; })
+          ? 'عندك دور كامل، ونص في دور تاني: بتدفع نص المبلغ عن النص، وبتدفع نصيب دورك في الشهور التانية.'
+          : 'انت في نصين: بتدفع نص المبلغ عن كل دور، وبتاخد نص قبض الشهر في كل واحد.') + '</div>' +
         rows +
         (share > 0
           ? '<div style="margin-top:12px"><div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
@@ -1853,7 +1880,11 @@
       var inShared = t && t.members.length > 1;
       var an = m.partner ? G.memberById(m.partner) : null;
       var mks = G.memberMonths(m.id);
-      var tag = mks.length > 1 ? 'نصين'
+      var ownT = G.ownTurnOf(m.id);
+      var ownMk = ownT ? ymAdd(G.startKey(), ts.indexOf(ownT)) : null;
+      var shareMks = mks.filter(function (k) { return k !== ownMk; });
+      var tag = (ownMk && shareMks.length) ? 'دور + نص'
+        : (shareMks.length && !ownMk) ? 'نصين'
         : m.ghost ? 'بدون حساب'
         : m.linkedTo ? 'حساب تاني لـ ' + firstName((G.memberById(m.linkedTo) || {}).name || '—')
         : (m.claimTo ? 'مستني تأكيد'
@@ -1864,9 +1895,11 @@
         (tag ? ' <span class="tag">' + esc(tag) + '</span>' : '') + '</span>' +
         '<span class="mcard-turn"' + (mks.indexOf(S.month) >= 0 ? ' data-now="1"' : '') + '>' +
         (mks.indexOf(S.month) >= 0 ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده')
-          : (mks.length > 1 ? 'نصين: ' + mks.map(function (k) { return ymName(k); }).join(' و ')
+          : (ownMk && shareMks.length
+            ? 'دوره ' + ymName(ownMk) + ' + نص ' + shareMks.map(function (k) { return ymName(k); }).join(' و ')
+          : (!ownMk && shareMks.length ? 'نصين: ' + shareMks.map(function (k) { return ymName(k); }).join(' و ')
           : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4))
-          : (m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—'))))) + '</span></div>' +
+          : (m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—')))))) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
@@ -2000,7 +2033,10 @@
     var shared = !!(t && t.members.length > 1);
     var mk = G.memberMonth(m.id);
     var mks = G.memberMonths(m.id);
-    var multi = mks.length > 1;
+    var ownT = G.ownTurnOf(m.id);
+    var ownMk = ownT ? G.memberMonth(m.id) : null;
+    var shareMks = mks.filter(function (k) { return k !== ownMk; });
+    var multi = shareMks.length > 0;
     var share = G.amount() / Math.max(1, t ? t.members.length : 1);
     var paidN = G.paidMonthsFor(m.id);
     var total = 0, paidAmt = 0;
@@ -2018,13 +2054,13 @@
       '<div class="mdet-row"><span>فاضل عليه</span><b class="' + (total - paidAmt > 0 ? 'warn' : 'good') + '">' +
         (total - paidAmt > 0 ? moneyS(total - paidAmt) + ' ج' : 'خلص') + '</b></div>' +
       '<div class="mdet-row"><span>إجمالي عليه</span><b>' + moneyS(total) + ' ج</b></div>' +
-      (multi ? '<div class="mdet-row"><span>نصيبه في كل دور</span><b>' + moneyS(G.amount() / 2) + ' ج</b></div>'
+      (multi ? '<div class="mdet-row"><span>نصيبه في كل نص</span><b>' + moneyS(G.amount() / 2) + ' ج</b></div>'
         : (shared ? '<div class="mdet-row"><span>نصيبه في الشهر</span><b>' + moneyS(share) + ' ج</b></div>' : '')) +
-      '<div class="mdet-row"><span>' + (multi ? 'نصين في' : 'دوره') + '</span><b>' +
-        (mks.length ? mks.map(function (k) { return ymLabel(k); }).join(' و ') : '—') + '</b></div>' +
+      '<div class="mdet-row"><span>دوره</span><b>' + (ownMk ? ymLabel(ownMk) : (mks.length ? 'نص بس' : '—')) + '</b></div>' +
       G.turnsOfMember(m.id).map(function (tt) {
         if (tt.anchor.id === m.id) return '';
-        return '<div class="mdet-row"><span>دور مشترك مع</span><b>' + esc(tt.anchor.name) + '</b></div>';
+        var smk = ymAdd(G.startKey(), G.turns().indexOf(tt));
+        return '<div class="mdet-row"><span>نص مع</span><b>' + esc(tt.anchor.name) + ' · ' + ymLabel(smk) + '</b></div>';
       }).join('') +
       G.slotPeople(m).map(function (p) {
         return '<div class="mdet-row"><span>انستاباي' + (G.slotPeople(m).length > 1 ? ' · ' + esc(p.name) : '') + '</span><b class="phone">' + esc(p.phone || '—') + '</b></div>';
@@ -2036,8 +2072,11 @@
         var cov = G.isCovered(key, m.id);
         var exT = G.exemptTurn(key);
         var ex = !!(exT && exT.members.some(function (x) { return x.id === m.id; }));
-        return '<span class="mon" data-paid="' + (ex ? 'x' : (cov ? 1 : 0)) + '" data-turn="' + (mk === key ? 1 : 0) + '">' +
-          (cov ? '✓ ' : '') + ymName(key) + (ex ? ' · صاحب الدور' : '') + '</span>';
+        var isOwn = (ownMk === key);
+        var isShare = shareMks.indexOf(key) >= 0;
+        var lbl = isOwn ? ' · دوره' : (isShare ? (ex ? ' · بيقبض نص' : ' · نص') : '');
+        return '<span class="mon" data-paid="' + (ex ? 'x' : (cov ? 1 : 0)) + '" data-turn="' + (isOwn ? 1 : 0) + '">' +
+          (cov ? '✓ ' : '') + ymName(key) + lbl + '</span>';
       }).join('') + '</div></div>';
 
     var recs = [];
@@ -2058,13 +2097,19 @@
     if (G.isAdmin()) {
       var anchors = G.turnsOfMember(m.id).filter(function (tt) { return tt.anchor.id !== m.id; });
       if (anchors.length) {
+        var halfOnly = G.isHalfOnly(m);
         html += '<h3 class="sec-title">أدوار مشتركة</h3><div class="card">' +
+          '<div class="hrow"><span>دوره الكامل</span>' +
+          '<span style="display:flex;align-items:center;gap:10px">' +
+          '<b class="' + (halfOnly ? 'warn' : 'good') + '">' + (halfOnly ? 'متشال' : 'معاه') + '</b>' +
+          '<button class="btn btn--ghost btn--small" style="width:auto;padding:6px 12px;font-size:12.5px" data-act="toggle-halfonly" data-id="' + m.id + '" data-on="' + (halfOnly ? '0' : '1') + '">' +
+            (halfOnly ? 'رجّعه' : 'شيله') + '</button></span></div>' +
           anchors.map(function (tt) {
             var cmk2 = G.memberMonth(tt.anchor.id);
-            return '<div class="hrow"><span>' + esc(tt.anchor.name) + (cmk2 ? ' · ' + ymName(cmk2) : '') + '</span>' +
-              '<button class="btn btn--ghost btn--small" data-act="unlink-partner" data-id="' + m.id + '" data-anchor="' + tt.anchor.id + '">شيله</button></div>';
+            return '<div class="hrow" style="margin-top:10px"><span>نص في ' + esc(tt.anchor.name) + (cmk2 ? ' · ' + ymName(cmk2) : '') + '</span>' +
+              '<button class="btn btn--ghost btn--small" style="width:auto;padding:6px 12px;font-size:12.5px" data-act="unlink-partner" data-id="' + m.id + '" data-anchor="' + tt.anchor.id + '">شيله</button></div>';
           }).join('') +
-          '<div class="pair-note">كل دور فيه نص: بيدفع نص المبلغ في الشهور العادية، وبياخد نص قبض الشهر في دوره.</div></div>';
+          '<div class="pair-note">كل نص بيدفع نص المبلغ في الشهور العادية، وبياخد نص قبض الشهر في دوره. لو دوره الكامل معاه، بيدفع نصيب دوره كمان في الشهور التانية.</div></div>';
       }
       var cands = G.turns().filter(function (t2) {
         if (t2.members.length >= 2) return false;
@@ -2074,7 +2119,7 @@
       if (cands.length && G.turnCount() > 2) {
         html += '<h3 class="sec-title">' + (anchors.length ? 'حطّه في دور تاني كمان' : 'حطّه في دور حد تاني') + '</h3><div class="card">' +
           '<span class="hint">هيتحط في نفس دور اللي تختاره، والدور ده يبقى فيه اتنين بيتقاسموا الحصة والقبض.' +
-          (anchors.length ? '' : ' ودوره الحالي هيتشال، عشان يبقى نص وبس.') + '</span>' +
+          ' ودوره هو يفضل زي ما هو، إلا لو شلت دوره من فوق.' + '</span>' +
           '<div class="months" style="margin-top:10px">' +
           cands.map(function (t2) {
             var cmk = G.memberMonth(t2.anchor.id);
@@ -2360,6 +2405,15 @@
     if (act === 'save-me') { doSaveMe(); return; }
     if (act === 'link-partner') { if (!G.isAdmin()) return; askLink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
     if (act === 'unlink-partner') { if (!G.isAdmin()) return; askUnlink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
+    if (act === 'toggle-halfonly') {
+      if (!G.isAdmin()) return;
+      var hid = el.getAttribute('data-id'), hon = el.getAttribute('data-on') === '1';
+      G.setHalfOnly(hid, hon, function (err) {
+        if (err) { S.err = err.code === 'permission-denied' ? 'مش مسموح لسه: لازم تحدّث الـRules في Firebase الأول.' : (err.message || String(err)); render(); }
+        else { S.err = ''; flash = hon ? 'بقى نص وبس، ودوره اتشال' : 'رجّع له دوره الكامل'; render(); }
+      });
+      return;
+    }
     if (act === 'cover') {
       var cMonth = el.getAttribute('data-month'), cOn = el.getAttribute('data-on') === '1';
       G.coverPartner(cMonth, cOn, function (err) {
@@ -2481,9 +2535,9 @@
     var pn = G.memberById(partnerId), an = G.memberById(anchorId);
     S.page = {
       type: 'confirm', title: 'دور مشترك',
-      text: (hasPay ? 'فيه مدفوعات مسجلة. الدمج بيقلل عدد الأدوار، فالشهور هتترتب من الأول ودفعة قديمة ممكن تظهر تحت شهر تاني. ' : '') +
-        (pn ? pn.name : '') + ' هيتحط في دور ' + (an ? an.name : '') +
-        '، والدور يبقى فيه اتنين بيتقاسموا الحصة والقبض.',
+      text: (hasPay ? 'فيه مدفوعات مسجلة، ودفعة قديمة ممكن تظهر تحت شهر تاني لو شلت دوره. ' : '') +
+        (pn ? pn.name : '') + ' هيبقى نص في دور ' + (an ? an.name : '') +
+        '، والدور يبقى فيه اتنين بيتقاسموا الحصة والقبض. دوره الكامل هيفضل معاه زي ما هو.',
       ok: 'ادمج'
     };
     pending = function () {

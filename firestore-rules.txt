@@ -108,18 +108,21 @@ service cloud.firestore {
       // مسح الجمعية: الأدمن بس.
       allow delete: if signedIn() && resource.data.adminUid == request.auth.uid;
 
-    // الأدمن بيحط العضو نص في أكتر من دور: ليستة أرقام أعضاء، ٣ بالكتير.
+    // الأدمن بيحط العضو نص في دور (أو أكتر)، ويقرر إذا كان نص وبس.
     function partnersOnly(code, uid) {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partners'])
-        && request.resource.data.partners is list
-        && request.resource.data.partners.size() <= 3
-        && request.resource.data.partners.toSet().size() == request.resource.data.partners.size()
-        && (request.resource.data.partners.size() == 0
-            || (request.resource.data.partners[0] is string && request.resource.data.partners[0].size() <= 40))
-        && (request.resource.data.partners.size() < 2
-            || (request.resource.data.partners[1] is string && request.resource.data.partners[1].size() <= 40))
-        && (request.resource.data.partners.size() < 3
-            || (request.resource.data.partners[2] is string && request.resource.data.partners[2].size() <= 40));
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partners', 'halfOnly'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['halfOnly'])
+            || request.resource.data.halfOnly is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['partners'])
+            || (request.resource.data.partners is list
+                && request.resource.data.partners.size() <= 3
+                && request.resource.data.partners.toSet().size() == request.resource.data.partners.size()
+                && (request.resource.data.partners.size() == 0
+                    || (request.resource.data.partners[0] is string && request.resource.data.partners[0].size() <= 40))
+                && (request.resource.data.partners.size() < 2
+                    || (request.resource.data.partners[1] is string && request.resource.data.partners[1].size() <= 40))
+                && (request.resource.data.partners.size() < 3
+                    || (request.resource.data.partners[2] is string && request.resource.data.partners[2].size() <= 40))));
     }
 
       match /members/{uid} {
@@ -156,7 +159,7 @@ service cloud.firestore {
           || (isAdmin(code) && partnersOnly(code, uid))
           // شيل نص قديم مكتوب في partner مع تنضيف partners في نفس الكتابة.
           || (isAdmin(code)
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partner', 'partners'])
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['partner', 'partners', 'halfOnly'])
               && request.resource.data.partner == ''
               && request.resource.data.partners is list
               && request.resource.data.partners.size() <= 3)
