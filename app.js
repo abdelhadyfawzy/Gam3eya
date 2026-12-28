@@ -300,7 +300,12 @@
   function amount() { return +C().amount || 0; }
   function count() { return +C().count || 0; }
   function startKey() { return C().start || todayKey(); }
-  function lastKey() { return ymAdd(startKey(), Math.max(1, count()) - 1); }
+  /* عدد الشهور = أكبر حاجة بين اللي الأدمن ظبطه وعدد الأدوار الفعلي.
+     ليه: العضو لما بينضم مش بيقدر يزوّد count (مستند الجمعية للأدمن بس)،
+     فممكن عدد الأعضاء يزيد عن عدد الشهور، وساعتها الأدوار الزيادة مايلاقوش
+     شهر خالص والشهور تقف بدري. الحساب كله بيمشي على الأدوار الحقيقية. */
+  function monthsCount() { return Math.max(count(), turnCount()); }
+  function lastKey() { return ymAdd(startKey(), Math.max(1, monthsCount()) - 1); }
   function setupReady() { return amount() > 0 && count() >= 2 && !!C().start; }
 
   // ترتيب الشهور: order في مستند الجمعية، وأي حد مش موجود فيه بيلحق بالآخر
@@ -443,7 +448,7 @@
     t.members.forEach(function (m) { if (isPaidOwn(monthKey, m.id)) paid = true; });
     return paid ? null : t;
   }
-  function payersCount(monthKey) { return Math.max(0, count() - (exemptTurn(monthKey) ? 1 : 0)); }
+  function payersCount(monthKey) { return Math.max(0, turnCount() - (exemptTurn(monthKey) ? 1 : 0)); }
   // الدور اكتمل لما كل أعضائه يبقوا مغطيين
   function paidTurns(monthKey) {
     var ex = exemptTurn(monthKey), n = 0;
@@ -489,7 +494,7 @@
   }
   function circleMonths() {
     var out = [], i;
-    for (i = 0; i < Math.max(1, count()); i++) out.push(ymAdd(startKey(), i));
+    for (i = 0; i < Math.max(1, monthsCount()); i++) out.push(ymAdd(startKey(), i));
     return out;
   }
 
@@ -955,7 +960,7 @@
     MONTHS: MONTHS, AR: AR, MAX_COUNT: MAX_COUNT, CODE_LEN: CODE_LEN, LS: LS,
     cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach, myLast: myLast,
     savedList: savedList, saveCircle: saveCircle, dropCircle: dropCircle, lastOpened: lastOpened,
-    C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
+    C: C, amount: amount, count: count, monthsCount: monthsCount, startKey: startKey, lastKey: lastKey,
     slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
     turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, collectorTurn: collectorTurn,
     turnNames: turnNames, isCovered: isCovered, isPaidOwn: isPaidOwn, exemptTurn: exemptTurn, paidTurns: paidTurns,
@@ -1502,12 +1507,18 @@
 
     var ts = G.turns();
     var shared = ts.filter(function (t) { return t.members.length > 1; }).length;
-    html += '<p class="lead">' + ar(ts.length) + ' من ' + ar(G.count()) + ' أدوار' +
+    html += '<p class="lead">' + ar(ts.length) + ' أدوار · ' + ar(G.monthsCount()) + ' شهر' +
       (shared ? ' · فيهم ' + ar(shared) + ' دور مشترك' : '') + '.<br>' +
       'كل دور بيدفع ' + money(G.amount()) + ' ج في الشهر، وفي شهره مايدفعش وياخد القبض ' +
-      money(G.amount() * Math.max(0, G.count() - 1)) + ' ج.' +
+      money(G.amount() * Math.max(0, ts.length - 1)) + ' ج.' +
       (shared ? '<br>الدور المشترك بيتقسم بينهم: نصيب كل واحد ' + moneyS(G.amount() / 2) +
-        ' ج في الدفع، و' + moneyS(G.amount() * Math.max(0, G.count() - 1) / 2) + ' ج من القبض.' : '') + '</p>';
+        ' ج في الدفع، و' + moneyS(G.amount() * Math.max(0, ts.length - 1) / 2) + ' ج من القبض.' : '') + '</p>';
+    if (G.isAdmin() && G.turnCount() > G.count()) {
+      html += '<div class="card card--note"><b>عدد الشهور أقل من عدد الأدوار.</b><br>' +
+        'عندك ' + ar(G.turnCount()) + ' دور و' + ar(G.count()) + ' شهر في الإعداد. الشهور بتتمدد لوحدها، ' +
+        'بس الأفضل تظبطهم زي بعض.' +
+        '<div class="empty-cta"><button class="btn btn--small" data-act="fix-count">خلي عدد الشهور ' + ar(G.turnCount()) + '</button></div></div>';
+    }
 
     if (!list.length) {
       html += '<div class="card card--note"><b>لسه مفيش حد.</b><br>ابعت الكود وهما يدخلوا لوحدهم.</div>';
@@ -1553,7 +1564,7 @@
         '<button class="btn" data-act="tab" data-tab="setup">روح للإعداد</button>' + sign();
     }
     html += '<p class="lead">من ' + ymLabel(G.startKey()) + ' لحد ' + ymLabel(G.lastKey()) +
-      '، ' + ar(G.count()) + ' شهر. دوس على أي شهر تفتحه.</p><div class="hist">';
+      '، ' + ar(G.monthsCount()) + ' شهر. دوس على أي شهر تفتحه.</p><div class="hist">';
 
     G.circleMonths().slice().reverse().forEach(function (key) {
       var n = G.paidTurns(key);
@@ -1602,7 +1613,7 @@
       html += '<div class="card">' +
         '<div class="hrow"><span>اسم الجمعية</span><b>' + esc(c.name || 'بدون اسم') + '</b></div>' +
         '<div class="hrow"><span>المبلغ الشهري</span><b>' + money(G.amount()) + ' ج</b></div>' +
-        '<div class="hrow"><span>عدد الأدوار</span><b>' + ar(G.count()) + '</b></div>' +
+        '<div class="hrow"><span>عدد الأدوار</span><b>' + ar(G.monthsCount()) + '</b></div>' +
         '<div class="hrow"><span>شهر البداية</span><b>' + ymLabel(G.startKey()) + '</b></div>' +
         '<div class="hint" style="margin-top:10px">تعديل الإعدادات والأدوار على الأدمن بس.</div></div>';
     } else {
@@ -1613,7 +1624,7 @@
       '<input class="inp" id="f-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (G.amount() ? money(G.amount()) : '') + '">' +
       '<span class="hint">بالجنيه. صاحب الدور مايدفعش في شهره، فالقبض = المبلغ × (عدد الأعضاء − ١).</span></div>' +
       '<div class="field"><label for="f-count">عدد الأدوار (الشهور)</label>' +
-      '<input class="inp" id="f-count" type="text" inputmode="numeric" autocomplete="off" value="' + ar(G.count()) + '">' +
+      '<input class="inp" id="f-count" type="text" inputmode="numeric" autocomplete="off" value="' + ar(G.monthsCount()) + '">' +
       '<span class="hint">من ٢ لـ ' + ar(MAX_COUNT) + '. الدور ممكن يشيل شخص واحد أو اتنين، وعدد الشهور = عدد الأدوار.</span></div>' +
       '<div class="field"><label for="f-month">شهر البداية</label>' +
       '<div class="two"><select class="sel" id="f-month">' + MONTHS.map(function (nm, idx) {
@@ -1911,6 +1922,14 @@
     if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; S._top = true; render(); return; }
     if (act === 'order') { S.page = { type: 'order' }; render(); return; }
 
+    if (act === 'fix-count') {
+      if (!G.isAdmin()) return;
+      G.saveSettings({ count: G.turnCount() }, function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+        else { flash = 'عدد الشهور بقى ' + ar(G.turnCount()); render(); }
+      });
+      return;
+    }
     if (act === 'move') { if (!G.isAdmin()) return; moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
 
     if (act === 'save-me') { doSaveMe(); return; }
