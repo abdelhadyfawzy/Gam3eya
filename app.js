@@ -201,7 +201,7 @@
         // name2 / phone2: من النسخة القديمة، بنقراهم للتوافق بس.
         return { id: d.id, name: v.name || '', phone: v.phone || '',
                  partner: v.partner || '', name2: v.name2 || '', phone2: v.phone2 || '',
-                 linkedTo: v.linkedTo || '', claimTo: v.claimTo || '',
+                 linkedTo: v.linkedTo || '', claimTo: v.claimTo || '', ghost: !!v.ghost,
                  joinedAt: v.joinedAt || null };
       });
       // الحسابات المربوطة مش أعضاء: بنعدّ الناس بس
@@ -759,6 +759,32 @@
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
 
+  // عضو بدون حساب: الأدمن بيضيفه بالاسم بس، وبيعمل دور زي أي حد،
+  // والأدمن هو اللي بيسجّل دفعاته ويرفع صوره.
+  function newGhostId() {
+    var out = 'g', i, chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    var buf = null;
+    if (window.crypto && window.crypto.getRandomValues) { buf = new Uint8Array(20); window.crypto.getRandomValues(buf); }
+    for (i = 0; i < 20; i++) out += chars.charAt(buf ? buf[i] % chars.length : Math.floor(Math.random() * chars.length));
+    return out;
+  }
+  function addGhostMember(name, phone, cb) {
+    if (!S.code) return;
+    if (!isAdmin()) { if (cb) cb(new Error('إضافة عضو من غير حساب للأدمن بس.')); return; }
+    name = String(name || '').trim().replace(/\s+/g, ' ');
+    if (name.length < 2) { if (cb) cb(new Error('اكتب اسم (حرفين على الأقل).')); return; }
+    phone = String(phone || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+    var id = newGhostId();
+    setBusy(true);
+    db.collection('circles').doc(S.code).collection('members').doc(id)
+      .set({
+        uid: id, name: name, phone: phone, ghost: true,
+        joinedAt: firebase.firestore.FieldValue.serverTimestamp()
+      })
+      .then(function () { setBusy(false); if (cb) cb(null, id); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
   function saveSettings(patch, cb) {
     if (!S.code) return;
     // إعدادات الجمعية والترتيب للأدمن بس.
@@ -826,16 +852,17 @@
 
   function payId(monthKey, uid) { return monthKey + '__' + uid; }
 
-  function markPaid(monthKey, paid, cb) {
-    if (!S.code || !S.uid) return;
-    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
+  // who = العضو اللي بنسجّل له (نفسي، أو عضو بدون حساب بيسجّله الأدمن)
+  function markPaidFor(who, monthKey, paid, cb) {
+    if (!S.code || !who) return;
+    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, who));
     setBusy(true);
-    var cur = payOf(monthKey, S.uid);
+    var cur = payOf(monthKey, who);
     var keepCover = !!(cur && cur.coversPartner);
     var op;
     if (paid) {
       op = ref.set({
-        uid: S.uid, month: monthKey, amount: amount(), coverOnly: false,
+        uid: who, month: monthKey, amount: amount(), coverOnly: false,
         paidAt: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true });
     } else if (keepCover) {
@@ -847,22 +874,24 @@
     op.then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
+  function markPaid(monthKey, paid, cb) { markPaidFor(S.uid, monthKey, paid, cb); }
 
   // الدفعة نفسها بتشيل علامة بس (hasReceipt)، والصورة في مستند لوحده
   // عشان فتح الشهر ما ينزّلش صور حد.
   // slot = 1 أو 2: الدور اللي فيه اتنين ليه صورتين، وكل واحدة ليها علامتها.
-  function setReceiptFlag(monthKey, size, slot, cb) {
+  function setReceiptFlag(monthKey, size, slot, cb, who) {
     if (typeof slot === 'function') { cb = slot; slot = 1; }
-    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
+    who = who || S.uid;
+    var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, who));
     var doc = {
-      uid: S.uid, month: monthKey, amount: amount(),
+      uid: who, month: monthKey, amount: amount(),
       paidAt: firebase.firestore.FieldValue.serverTimestamp()
     };
     if (slot === 2) {
       doc.hasReceipt2 = true; doc.receiptSize2 = size;
       // صورة الشريك بتتخزن على مستند صاحب الدور: لو صاحب الدور لسه ما دفعش،
       // المستند يفضل coverOnly ومش بيتحسب إنه دفع.
-      if (!isPaidOwn(monthKey, S.uid)) doc.coverOnly = true;
+      if (!isPaidOwn(monthKey, who)) doc.coverOnly = true;
     } else {
       doc.hasReceipt = true; doc.receiptSize = size; doc.coverOnly = false;
     }
@@ -921,11 +950,12 @@
   /* رفع صورة التحويل.
      slot = 1 أو 2 (الدور اللي فيه شخصين ليه صورتين). بنقرا المستند الأول
      عشان صورة الشخص التاني ما تتمسحش، وبعدين بنكتب الاتنين مع بعض. */
-  function uploadReceipt(file, monthKey, slot, cb) {
+  function uploadReceipt(file, monthKey, slot, cb, who) {
     if (typeof slot === 'function') { cb = slot; slot = 1; }
     slot = slot === 2 ? 2 : 1;
+    who = who || S.uid;
     setBusy(true);
-    var ref = db.collection('circles').doc(S.code).collection('receipts').doc(payId(monthKey, S.uid));
+    var ref = db.collection('circles').doc(S.code).collection('receipts').doc(payId(monthKey, who));
     ref.get().then(function (snap) {
       var cur = (snap && snap.exists && snap.data()) || {};
       var other = slot === 2 ? (cur.dataUrl || '') : (cur.dataUrl2 || '');
@@ -938,7 +968,7 @@
           return;
         }
         var doc = {
-          uid: S.uid, month: monthKey, dataUrl: '', size: 0,
+          uid: who, month: monthKey, dataUrl: '', size: 0,
           createdAt: firebase.firestore.FieldValue.serverTimestamp()
         };
         if (slot === 2) {
@@ -950,11 +980,11 @@
         }
         ref.set(doc, { merge: true }).then(function () {
           return new Promise(function (res, rej) {
-            setReceiptFlag(monthKey, dataUrl.length, slot, function (e) { e ? rej(e) : res(); });
+            setReceiptFlag(monthKey, dataUrl.length, slot, function (e) { e ? rej(e) : res(); }, who);
           });
         }).then(function () {
-          receiptCache[receiptKey(monthKey, S.uid, 1)] = doc.dataUrl;
-          if (doc.dataUrl2) receiptCache[receiptKey(monthKey, S.uid, 2)] = doc.dataUrl2;
+          receiptCache[receiptKey(monthKey, who, 1)] = doc.dataUrl;
+          if (doc.dataUrl2) receiptCache[receiptKey(monthKey, who, 2)] = doc.dataUrl2;
           setBusy(false); cb(null);
         }).catch(function (e) { setBusy(false); cb(e); });
       });
@@ -1113,7 +1143,8 @@
     owedMonthsFor: owedMonthsFor, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
     saveSettings: saveSettings, saveMe: saveMe, linkPartner: linkPartner, unlinkPartner: unlinkPartner,
-    coverPartner: coverPartner, markPaid: markPaid, isAdmin: isAdmin,
+    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember,
+    uploadReceiptFor: function (f, m, sl, cb, who) { uploadReceipt(f, m, sl, cb, who); }, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
     openSaved: openSaved, refreshSaved: refreshSaved, patchEntry: patchEntry,
@@ -1407,6 +1438,9 @@
     if (opt.toggleAct === 'cover') {
       check = '<button class="slot-check" data-act="cover" data-month="' + monthKey + '" data-on="' + (cov ? 0 : 1) +
         '" aria-label="' + (cov ? 'شيل تسجيل الدفع' : 'سجّل الدفع') + '">' + (cov ? '✓' : '') + '</button>';
+    } else if (opt.toggleAct === 'ghost') {
+      check = '<button class="slot-check" data-act="toggle-ghost" data-uid="' + person.id + '" data-paid="' + (cov ? 1 : 0) +
+        '" aria-label="' + (cov ? 'شيل علامة الدفع' : 'سجّل إنه دفع') + '">' + (cov ? '✓' : '') + '</button>';
     } else if (opt.toggleAct === 'toggle-me') {
       check = '<button class="slot-check" data-act="toggle-me" data-paid="' + (cov ? 1 : 0) +
         '" aria-label="' + (cov ? 'شيل علامة الدفع' : 'سجّل إنك دفعت') + '">' + (cov ? '✓' : '') + '</button>';
@@ -1426,8 +1460,8 @@
       ((opt.canUpload || opt.note)
         ? '<div class="slot-foot">' +
             (opt.canUpload
-              ? '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey +
-                '" data-slot="' + (opt.uploadSlot || 1) + '">' +
+              ? '<button class="btn btn--ghost btn--small" data-act="' + (opt.uploadAct || 'upload') + '" data-month="' + monthKey +
+                '" data-slot="' + (opt.uploadSlot || 1) + '"' + (opt.uploadAct ? ' data-uid="' + person.id + '"' : '') + '>' +
                 (ref ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل') + '</button>'
               : '') +
             (opt.note ? '<span class="slot-amt">' + opt.note + '</span>' : '') +
@@ -1520,6 +1554,19 @@
   function turnRow(monthKey, t, color) {
     var mine = t.members.some(function (m) { return m.id === S.uid; });
     var st = turnState(monthKey, t);
+
+    if (t.members.length === 1 && t.members[0].ghost) {
+      var g = t.members[0];
+      var admin = G.isAdmin();
+      var o = { tag: 'بدون حساب', note: '' };
+      if (admin) { o.toggleAct = 'ghost'; o.canUpload = true; o.uploadSlot = 1; o.uploadAct = 'upload-ghost'; }
+      return '<li class="prow prow--group" data-paid="' + (st.done ? 1 : 0) + '" data-me="0">' +
+        '<div class="prow-main">' +
+        '<div class="p-name p-name--pair">' + esc(g.name) + '</div>' +
+        '<div class="p-sub">' + (admin ? 'انت اللي بتسجّل له' : 'مفيش حساب') + '</div>' +
+        paySlot(monthKey, g, o) +
+        '</div>' + amountCell(monthKey, t, color) + '</li>';
+    }
 
     if (t.members.length === 1) {
       var m = t.members[0];
@@ -1713,7 +1760,8 @@
       var mine = m.id === S.uid;
       var inShared = t && t.members.length > 1;
       var an = m.partner ? G.memberById(m.partner) : null;
-      var tag = m.linkedTo ? 'حساب تاني لـ ' + firstName((G.memberById(m.linkedTo) || {}).name || '—')
+      var tag = m.ghost ? 'بدون حساب'
+        : m.linkedTo ? 'حساب تاني لـ ' + firstName((G.memberById(m.linkedTo) || {}).name || '—')
         : (m.claimTo ? 'مستني تأكيد'
         : (an ? 'في دور ' + firstName(an.name) : (inShared ? 'دور مشترك' : (G.isPair(m) ? 'دور فيه شخصين' : ''))));
       // div مش button، عشان جواه زرار الإزالة (زرار جوه زرار مش صح)
@@ -1741,7 +1789,8 @@
     });
 
     html += '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="share-code">ابعت كود الجمعية</button>' +
-      (admin ? '<button class="btn btn--ghost btn--small" data-act="order">ترتيب الشهور</button>' : '') + '</div>';
+      (admin ? '<button class="btn btn--ghost btn--small" data-act="order">ترتيب الشهور</button>' : '') + '</div>' +
+      (admin ? '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="add-ghost">أضف عضو من غير حساب</button></div>' : '');
     return html + sign();
   }
 
@@ -1943,6 +1992,22 @@
     return html + sign();
   }
 
+  // شيت: عضو جديد من غير موبايل
+  function pageGhost() {
+    return '<div class="backdrop"><div class="sheet">' +
+      '<button class="sheet-x" data-act="close-page" aria-label="إغلاق">&#215;</button>' +
+      '<h3 class="sheet-title">عضو من غير حساب</h3>' +
+      '<p class="sheet-text">للناس اللي مش هتفتح التطبيق. هياخد دور زي أي حد، وانت اللي تسجّل دفعاته وترفع صوره.</p>' +
+      '<div class="field"><label for="g-name">الاسم</label>' +
+      '<input class="inp inp--text" id="g-name" type="text" maxlength="40" placeholder="اسم العضو"></div>' +
+      '<div class="field"><label for="g-phone">الموبايل (اختياري)</label>' +
+      '<input class="inp inp--text" id="g-phone" type="tel" inputmode="tel" maxlength="40" placeholder="لو عنده رقم اكتبه"></div>' +
+      '<p class="sheet-text muted">لو كتبت رقمه، لما ينزّل التطبيق ويكتب نفس الرقم هيتعرف عليه ويطلب يتربط بحسابه ده.</p>' +
+      '<div class="btn-row"><button class="btn" data-act="save-ghost"' + (S.busy ? ' disabled' : '') + '>ضيفه</button>' +
+      '<button class="btn btn--ghost" data-act="close-page">إلغاء</button></div>' +
+      '</div></div>';
+  }
+
   function pageOrder() {
     if (!G.isAdmin()) return screenMembers();
     var ts = G.turns();
@@ -1996,6 +2061,7 @@
       if (S.page.type === 'receipt') return pageReceipt(S.page.url);
       if (S.page.type === 'loading') return '<div class="boot">بنجيب الصورة…</div>';
       if (S.page.type === 'confirm') return pageConfirm();
+      if (S.page.type === 'ghost') return pageGhost();
     }
     if (S.tab === 'members') return screenMembers();
     if (S.tab === 'history') return screenHistory();
@@ -2121,6 +2187,35 @@
     if (act === 'order') { S.page = { type: 'order' }; render(); return; }
 
     if (act === 'retry-claim') { S.claimErr = ''; G.armClaimCheck(); render(); return; }
+    if (act === 'add-ghost') { S.page = { type: 'ghost' }; render(); return; }
+    if (act === 'save-ghost') {
+      var gn = document.getElementById('g-name'), gp = document.getElementById('g-phone');
+      G.addGhostMember(gn ? gn.value : '', gp ? gp.value : '', function (err) {
+        if (err) { S.err = err.message || String(err); render(); return; }
+        S.page = null; flash = 'اتضاف عضو بدون حساب'; render();
+      });
+      return;
+    }
+    if (act === 'toggle-ghost') {
+      if (!G.isAdmin()) return;
+      var gu = el.getAttribute('data-uid'), gp = el.getAttribute('data-paid') === '1';
+      G.markPaidFor(gu, S.month, !gp, function (err) {
+        if (err) { S.err = err.message || String(err); render(); }
+        else { flash = !gp ? 'اتسجلت دفعته' : 'اتشالت دفعته'; render(); }
+      });
+      return;
+    }
+    if (act === 'upload-ghost') {
+      if (!G.isAdmin()) return;
+      var gu2 = el.getAttribute('data-uid'), gsl = +el.getAttribute('data-slot') || 1, gmo = el.getAttribute('data-month');
+      G.pickImage(function (file) {
+        G.uploadReceiptFor(file, gmo, gsl, function (err) {
+          if (err) { S.err = err.message || String(err); render(); }
+          else { flash = 'اترفعت صورته'; render(); }
+        }, gu2);
+      });
+      return;
+    }
     if (act === 'approve-claim') {
       if (!G.isAdmin()) return;
       G.approveClaim(el.getAttribute('data-id'), function (err) {

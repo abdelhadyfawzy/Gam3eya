@@ -74,6 +74,12 @@ service cloud.firestore {
         && request.resource.data.claimTo == '';
     }
 
+    // عضو بدون حساب (ghost): الأدمن بيضيفه بالاسم بس، ومحدش بيدخل بيه.
+    function isGhost(code, uid) {
+      return exists(/databases/$(database)/documents/circles/$(code)/members/$(uid))
+        && get(/databases/$(database)/documents/circles/$(code)/members/$(uid)).data.ghost == true;
+    }
+
     function validCircle(d, code) {
       return d.code == code
         && d.name is string && d.name.size() <= 40
@@ -108,10 +114,20 @@ service cloud.firestore {
         allow get: if signedIn() && (isMember(code) || request.auth.uid == uid);
         allow list: if isMember(code);
         // إنشاء مستند العضو: لصاحبه بس. الأدمن مايعملش عضو لحد.
-        allow create: if signedIn()
-          && request.auth.uid == uid
-          && validMember(request.resource.data, uid)
-          && (!('claimTo' in request.resource.data) || claimOk(code, uid, request.resource.data.claimTo));
+        allow create: if signedIn() && (
+          (request.auth.uid == uid
+            && validMember(request.resource.data, uid)
+            && (!('claimTo' in request.resource.data) || claimOk(code, uid, request.resource.data.claimTo)))
+          // الأدمن يضيف عضو بدون حساب: مستند جديد، صاحبه مفيش، وبيتحسب دور.
+          || (isAdmin(code)
+            && request.resource.data.ghost == true
+            && request.resource.data.uid == uid
+            && request.resource.data.name is string
+            && request.resource.data.name.size() >= 2
+            && request.resource.data.name.size() <= 40
+            && request.resource.data.phone is string
+            && request.resource.data.phone.size() <= 40)
+        );
         // التعديل: صاحب المستند يعدّل بياناته هو بس (الاسم والرقم)،
         // أو الأدمن يحط العضو في دور حد تاني (partner) أو يفكها.
         // مفيش أي حقل تاني، ومفيش uid.
@@ -122,6 +138,12 @@ service cloud.firestore {
             && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['claimTo'])
                 || claimOk(code, uid, request.resource.data.claimTo)))
           || (isAdmin(code) && (partnerOnly(code, uid) || linkOnly(code, uid) || claimClear(code, uid)))
+          // الأدمن يعدّل اسم/رقم عضو من غير حساب
+          || (isAdmin(code) && isGhost(code, uid)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone'])
+              && request.resource.data.name is string && request.resource.data.name.size() >= 2
+              && request.resource.data.name.size() <= 40
+              && request.resource.data.phone is string && request.resource.data.phone.size() <= 40)
         );
         // العضو يقدر يخرج بنفسه، والأدمن يقدر يشيل أي عضو.
         allow delete: if signedIn() && (request.auth.uid == uid || isAdmin(code));
@@ -134,10 +156,11 @@ service cloud.firestore {
         allow get: if isMember(code);
         allow list: if false;
         allow create, update: if signedIn()
-          && request.resource.data.uid == request.auth.uid
+          && (request.resource.data.uid == request.auth.uid
+              || (isAdmin(code) && isGhost(code, request.resource.data.uid)))
           && request.resource.data.month is string
           && request.resource.data.month.matches('^[0-9]{4}-[0-9]{2}$')
-          && rid == request.resource.data.month + '__' + request.auth.uid
+          && rid == request.resource.data.month + '__' + request.resource.data.uid
           && request.resource.data.dataUrl is string
           && request.resource.data.dataUrl.size() <= 950 * 1024
           && request.resource.data.size is number;
@@ -146,16 +169,19 @@ service cloud.firestore {
 
       match /payments/{pid} {
         allow get, list: if isMember(code);
+        // صاحب الدفعة، أو الأدمن لما يكون بيسجّل لعضو من غير حساب.
         allow create: if signedIn()
-          && request.resource.data.uid == request.auth.uid
+          && (request.resource.data.uid == request.auth.uid
+              || (isAdmin(code) && isGhost(code, request.resource.data.uid)))
           && request.resource.data.month is string
           && request.resource.data.month.matches('^[0-9]{4}-[0-9]{2}$')
-          && pid == request.resource.data.month + '__' + request.auth.uid
+          && pid == request.resource.data.month + '__' + request.resource.data.uid
           && request.resource.data.amount is number
           && request.resource.data.amount >= 0;
         allow update: if signedIn()
-          && resource.data.uid == request.auth.uid
-          && request.resource.data.uid == request.auth.uid
+          && (resource.data.uid == request.auth.uid
+              || (isAdmin(code) && isGhost(code, resource.data.uid)))
+          && request.resource.data.uid == resource.data.uid
           && request.resource.data.month == resource.data.month;
         // صاحب الدفعة، أو الأدمن لما يمسح الجمعية كلها.
         allow delete: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin(code));
