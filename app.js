@@ -311,7 +311,28 @@
      ليه: العضو لما بينضم مش بيقدر يزوّد count (مستند الجمعية للأدمن بس)،
      فممكن عدد الأعضاء يزيد عن عدد الشهور، وساعتها الأدوار الزيادة مايلاقوش
      شهر خالص والشهور تقف بدري. الحساب كله بيمشي على الأدوار الحقيقية. */
-  function monthsCount() { return Math.max(count(), turnCount()); }
+  // جدول الشهور اللي الأدمن ظبطه بنفسه: [{m:'2027-03', ids:['x','y']}].
+  // لو موجود، هو المصدر: كل شهر فيه اسم واحد (دور كامل) أو اسمين (نصين).
+  var schCache = null, schRef = undefined;
+  function schedule() {
+    var raw = C().schedule;
+    if (raw === schRef) return schCache;
+    schRef = raw;
+    if (!raw || !raw.length || !raw.slice) { schCache = null; return null; }
+    var out = [], i, e;
+    for (i = 0; i < raw.length; i++) {
+      e = raw[i] || {};
+      if (!e.m || !/^[0-9]{4}-[0-9]{2}$/.test(e.m)) continue;
+      out.push({ m: e.m, ids: (e.ids && e.ids.slice) ? e.ids.slice(0, 2) : [] });
+    }
+    schCache = out.length ? out : null;
+    return schCache;
+  }
+  function monthsCount() {
+    var sch = schedule();
+    if (sch) return sch.length;
+    return Math.max(count(), turnCount());
+  }
   function lastKey() { return ymAdd(startKey(), Math.max(1, monthsCount()) - 1); }
   function setupReady() { return amount() > 0 && count() >= 2 && !!C().start; }
 
@@ -347,6 +368,10 @@
     S.members.forEach(function (m) {
       s += m.id + ':' + (m.partner || '') + ':' + ((m.partners || []).join('+')) + ':' + (m.halfOnly ? 'H' : '') + ':' + (m.linkedTo || '') + ':' + (m.claimTo || '') + '|';
     });
+    var sch = C().schedule;
+    if (sch && sch.length) {
+      sch.forEach(function (e) { s += '|' + (e && e.m) + ':' + ((e && e.ids) || []).join('+'); });
+    }
     return s + '#' + (C().order || []).join(',');
   }
   // الأدوار اللي العضو شريك فيها (نص). الواحد ينفع يبقى نص في أكتر من دور،
@@ -369,6 +394,21 @@
   function turns() {
     var sig = turnsSignature();
     if (turnsCache && sig === turnsSig) return turnsCache;
+    var sch = schedule(), schOut = [], schById = {};
+    if (sch) {
+      S.members.forEach(function (m) { if (!m.linkedTo) schById[m.id] = m; });
+      sch.forEach(function (e) {
+        var ms = [];
+        e.ids.forEach(function (id) {
+          var m = schById[id];
+          if (m && ms.indexOf(m) < 0 && ms.length < 2) ms.push(m);
+        });
+        if (!ms.length) return;
+        schOut.push({ anchor: ms[0], members: ms, mk: e.m });
+      });
+      turnsCache = schOut; turnsSig = sig;
+      return schOut;
+    }
     var list = orderedMembers(), byId = {}, out = [], turnOf = {};
     // الحساب المربوط بعضو تاني مش بياخد دور، والحساب المستني تأكيد برضه
     // مش بياخد دور لحد ما الأدمن يقرر (يوافق أو يقول ده حد تاني).
@@ -401,6 +441,10 @@
     turnsCache = out; turnsSig = sig;
     return out;
   }
+  function turnMonth(t) {
+    if (!t) return null;
+    return t.mk || ymAdd(startKey(), turns().indexOf(t));
+  }
   function turnsOfMember(id) {
     var ts = turns(), out = [], i, j;
     for (i = 0; i < ts.length; i++) {
@@ -427,16 +471,22 @@
     return t ? turns().indexOf(t) : -1;
   }
   function memberMonth(id) {
-    var i = turnIndex(id);
-    return i < 0 ? null : ymAdd(startKey(), i);
+    var t = ownTurnOf(id) || turnOfMember(id);
+    if (!t) return null;
+    return t.mk || ymAdd(startKey(), turns().indexOf(t));
   }
   // كل شهور العضو: واحد في العادي، واتنين لو هو نص في دورين.
   function memberMonths(id) {
     var ts = turns();
-    return turnsOfMember(id).map(function (t) { return ymAdd(startKey(), ts.indexOf(t)); });
+    return turnsOfMember(id).map(function (t) { return t.mk || ymAdd(startKey(), ts.indexOf(t)); });
   }
   function collectorTurn(monthKey) {
-    var ts = turns(), i = ymDiff(startKey(), monthKey);
+    var ts = turns(), i;
+    if (schedule()) {
+      for (i = 0; i < ts.length; i++) if (ts[i].mk === monthKey) return ts[i];
+      return null;
+    }
+    i = ymDiff(startKey(), monthKey);
     return (i >= 0 && i < ts.length) ? ts[i] : null;
   }
   // للتوافق: أماكن محتاجة عضو واحد بس
@@ -661,9 +711,18 @@
     return n;
   }
   function circleMonths() {
-    var out = [], i;
+    var sch = schedule(), out = [], i;
+    if (sch) { sch.forEach(function (e) { out.push(e.m); }); return out; }
     for (i = 0; i < Math.max(1, monthsCount()); i++) out.push(ymAdd(startKey(), i));
     return out;
+  }
+  // الشهور للعرض في شاشة التحرير: الجدول لو موجود، وإلا الأدوار الحالية.
+  function scheduleList() {
+    var sch = schedule();
+    if (sch) return sch;
+    return turns().map(function (t, i) {
+      return { m: t.mk || ymAdd(startKey(), i), ids: t.members.map(function (x) { return x.id; }) };
+    });
   }
 
   /* ================= ٧. الكتابة على Firebase ================= */
@@ -845,6 +904,22 @@
         joinedAt: firebase.firestore.FieldValue.serverTimestamp()
       })
       .then(function () { setBusy(false); if (cb) cb(null, id); })
+      .catch(function (e) { setBusy(false); if (cb) cb(e); });
+  }
+
+  // حفظ جدول الشهور كامل (الأدمن بس).
+  function saveSchedule(list, cb) {
+    if (!S.code) return;
+    if (!isAdmin()) { if (cb) cb(new Error('الشهور للأدمن بس.')); return; }
+    var clean = [];
+    (list || []).forEach(function (e) {
+      if (!e || !/^[0-9]{4}-[0-9]{2}$/.test(e.m || '')) return;
+      clean.push({ m: e.m, ids: (e.ids || []).slice(0, 2) });
+    });
+    if (!clean.length) { if (cb) cb(new Error('لازم شهر واحد على الأقل.')); return; }
+    setBusy(true);
+    db.collection('circles').doc(S.code).update({ schedule: clean })
+      .then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
 
@@ -1231,12 +1306,12 @@
     rejectClaim: rejectClaim, unlinkIdentity: unlinkIdentity,
     collectedAmount: collectedAmount, payOf: payOf, receiptRef: receiptRef,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
-    memberMonth: memberMonth, memberMonths: memberMonths, shareOf: shareOf, collectorOf: collectorOf, me: me, paidMap: paidMap,
+    memberMonth: memberMonth, memberMonths: memberMonths, turnMonth: turnMonth, shareOf: shareOf, schedule: schedule, scheduleList: scheduleList, collectorOf: collectorOf, me: me, paidMap: paidMap,
     paidCount: paidCount, payersCount: payersCount,
     owedMonthsFor: owedMonthsFor, memberById: memberById, paidMonthsFor: paidMonthsFor,
     circleMonths: circleMonths, setBusy: setBusy, joinCircle: joinCircle,
     saveSettings: saveSettings, saveMe: saveMe, linkPartner: linkPartner, unlinkPartner: unlinkPartner,
-    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember, addShare: addShare, removeShare: removeShare, setHalfOnly: setHalfOnly,
+    coverPartner: coverPartner, markPaid: markPaid, markPaidFor: markPaidFor, addGhostMember: addGhostMember, addShare: addShare, removeShare: removeShare, setHalfOnly: setHalfOnly, saveSchedule: saveSchedule,
     uploadReceiptFor: function (f, m, sl, cb, who) { uploadReceipt(f, m, sl, cb, who); }, isAdmin: isAdmin,
     pickImage: pickImage, uploadReceipt: uploadReceipt, openReceipt: openReceipt,
     removeMember: removeMember, deleteCircle: deleteCircle, leaveCircle: leaveCircle,
@@ -1573,6 +1648,10 @@
     var share = G.shareOf(S.uid, monthKey);
     var ex = G.exemptTurn(monthKey);
 
+    if (!myTurns.length) {
+      return '<div class="card card--note"><b>انت مش في أي شهر لسه.</b><br>الأدمن يظبط الشهور ويحطك في واحد.</div>';
+    }
+
     // نص في أكتر من دور: بطاقة واحدة، ونصيبه بيتجمع من الأدوار اللي مش بتقبض.
     if (myTurns.length > 1) {
       var mineMulti = G.isPaidOwn(monthKey, S.uid);
@@ -1696,7 +1775,7 @@
         var d = p.paidAt.toDate();
         tm = ' · الساعة ' + ar(pad2s(d.getHours())) + ':' + ar(pad2s(d.getMinutes()));
       }
-      var mk = G.memberMonth(m.id);
+      var mk = G.turnMonth(t) || G.memberMonth(m.id);
       var sub = st.done
         ? ((ref ? 'رفع صورة التحويل' : 'من غير صورة') + tm)
         : (mk ? 'دوره ' + ymName(mk) : '');
@@ -1727,7 +1806,8 @@
     return '<li class="prow prow--group" data-paid="' + (st.done ? 1 : 0) + '" data-me="' + (mine ? 1 : 0) + '">' +
       '<div class="prow-main">' +
       '<div class="p-name p-name--pair">' + esc(G.turnNames(t)) + '</div>' +
-      '<div class="p-sub">دفع ' + ar(st.covered) + ' من ' + ar(st.total) + (st.done ? ' ✓' : '') + '</div>' +
+      '<div class="p-sub">' + (G.schedule() ? 'دوره ' + ymName(G.turnMonth(t)) + ' · ' : '') +
+        'دفع ' + ar(st.covered) + ' من ' + ar(st.total) + (st.done ? ' ✓' : '') + '</div>' +
       rows +
       '</div>' + amountCell(monthKey, t, color) +
       '</li>';
@@ -2072,10 +2152,11 @@
         var cov = G.isCovered(key, m.id);
         var exT = G.exemptTurn(key);
         var ex = !!(exT && exT.members.some(function (x) { return x.id === m.id; }));
-        var isOwn = (ownMk === key);
-        var isShare = shareMks.indexOf(key) >= 0;
-        var lbl = isOwn ? ' · دوره' : (isShare ? (ex ? ' · بيقبض نص' : ' · نص') : '');
-        return '<span class="mon" data-paid="' + (ex ? 'x' : (cov ? 1 : 0)) + '" data-turn="' + (isOwn ? 1 : 0) + '">' +
+        var myTs = G.turnsOfMember(m.id);
+        var ownHere = myTs.some(function (tt) { return tt.anchor.id === m.id && G.turnMonth(tt) === key; });
+        var here = myTs.some(function (tt) { return G.turnMonth(tt) === key; });
+        var lbl = ownHere ? ' · دوره' : (here ? (ex ? ' · بيقبض نص' : ' · نص') : '');
+        return '<span class="mon" data-paid="' + (ex ? 'x' : (cov ? 1 : 0)) + '" data-turn="' + (ownHere ? 1 : 0) + '">' +
           (cov ? '✓ ' : '') + ymName(key) + lbl + '</span>';
       }).join('') + '</div></div>';
 
@@ -2094,7 +2175,11 @@
     }
 
     // الأدمن بس: الدمج وفكه. الـRules بتسمحله بحقل partner بس.
-    if (G.isAdmin()) {
+    if (G.isAdmin() && G.schedule()) {
+      html += '<h3 class="sec-title">أدواره</h3><div class="card">' +
+        '<div class="pair-note">الشهور بتتظبط من شاشة الشهور: انت اللي بتحدد كل شهر مين فيه، والاسم ينفع يتكرر في أكتر من شهر.</div>' +
+        '<div class="btn-row" style="margin-top:10px"><button class="btn btn--ghost btn--small" data-act="order">افتح الشهور</button></div></div>';
+    } else if (G.isAdmin()) {
       var anchors = G.turnsOfMember(m.id).filter(function (tt) { return tt.anchor.id !== m.id; });
       if (anchors.length) {
         var halfOnly = G.isHalfOnly(m);
@@ -2160,23 +2245,76 @@
       '</div></div>';
   }
 
+  /* شاشة الشهور: الأدمن هو اللي بيحدد كل شهر مين فيه.
+     اسم واحد = دور كامل، واسمين = نصين. ويضيف ويشيل شهور بنفسه. */
+  function draftSchedule() {
+    if (!S.draftList) S.draftList = G.scheduleList().map(function (e) { return { m: e.m, ids: (e.ids || []).slice() }; });
+    return S.draftList;
+  }
   function pageOrder() {
     if (!G.isAdmin()) return screenMembers();
-    var ts = G.turns();
+    var list = draftSchedule();
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
-      '<h2 class="page-title">ترتيب الشهور</h2>' + banner() +
-      '<p class="lead">اللي فوق بيقبض أول شهر. حرّك أي دور فوق أو تحت، والترتيب بيتحفظ للكل.</p>' +
+      '<h2 class="page-title">الشهور</h2>' + banner() +
+      '<p class="lead">انت اللي بتحدد كل شهر مين فيه: اسم واحد = دور كامل، واسمين = نصين. اضغط على أي شهر تختار الناس، وتقدر تضيف شهر أو تشيله.</p>' +
       '<div class="card">';
-    ts.forEach(function (t, i) {
-      var mk = ymAdd(G.startKey(), i);
-      html += '<div class="order-row">' +
-        '<span class="order-num">' + ar(i + 1) + '</span>' +
-        '<span class="order-name">' + esc(G.turnNames(t)) + '<span style="color:var(--ink-3);font-weight:400"> · ' + ymLabel(mk) + '</span></span>' +
-        '<button class="order-mv" data-act="move" data-id="' + t.anchor.id + '" data-dir="-1"' + (i === 0 ? ' disabled' : '') + ' aria-label="فوق">▲</button>' +
-        '<button class="order-mv" data-act="move" data-id="' + t.anchor.id + '" data-dir="1"' + (i === ts.length - 1 ? ' disabled' : '') + ' aria-label="تحت">▼</button>' +
-        '</div>';
+    list.forEach(function (e, i) {
+      var names = (e.ids || []).map(function (id) {
+        var m = G.memberById(id);
+        return m ? m.name : '—';
+      }).filter(function (x) { return x; });
+      html += '<button data-act="edit-month" data-idx="' + i + '" style="display:flex;align-items:center;gap:10px;width:100%;text-align:start;background:transparent;border:0;border-top:' + (i ? '1px solid var(--line)' : '0') + ';padding:12px 0">' +
+        '<span style="flex:0 0 auto;width:26px;height:26px;display:grid;place-items:center;border-radius:50%;background:var(--surface-2);font-weight:800;font-size:12.5px">' + ar(i + 1) + '</span>' +
+        '<span style="flex:1 1 auto;min-width:0">' +
+        '<span style="display:block;font-weight:800;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' +
+        (names.length ? esc(names.join(' و ')) + (names.length > 1 ? ' <span style="color:var(--ink-3);font-weight:400;font-size:12px">· نصين</span>' : '')
+          : '<span style="color:var(--ink-3);font-weight:400">فاضي · اختار</span>') + '</span>' +
+        '<span style="display:block;font-size:12px;color:var(--ink-3);margin-top:2px">' + ymLabel(e.m) + '</span></span>' +
+        '<span style="flex:0 0 auto;font-size:12.5px;color:var(--accent);font-weight:700">تعديل</span>' +
+        '</button>';
     });
+    html += '</div>';
+    html += '<div class="btn-row"><button class="btn btn--ghost" data-act="add-month">أضف شهر</button></div>';
+    var out = G.orderedMembers().filter(function (m) {
+      var inSch = false;
+      list.forEach(function (e) { if ((e.ids || []).indexOf(m.id) >= 0) inSch = true; });
+      return !inSch;
+    });
+    if (out.length) {
+      html += '<div class="card card--note"><b>مش في أي شهر:</b><br>' +
+        esc(out.map(function (m) { return m.name; }).join('، ')) + '</div>';
+    }
     return html + '</div>' + sign();
+  }
+
+  /* اختيار ناس الشهر: من ليستة كل الأعضاء، واحد أو اتنين. */
+  function pageMonth() {
+    if (!G.isAdmin()) return screenMembers();
+    var list = draftSchedule();
+    var idx = S.page.idx, e = list[idx] || { m: '', ids: [] };
+    var draft = (S.draft && S.draft.idx === idx) ? S.draft.ids : (e.ids || []);
+    var html = '<div class="backdrop"><div class="sheet">' +
+      '<button class="sheet-x" data-act="close-page" aria-label="إغلاق">&#215;</button>' +
+      '<h3 class="sheet-title">' + (e.m ? ymLabel(e.m) : 'شهر جديد') + '</h3>' +
+      '<p class="sheet-text">اختار اسم واحد (دور كامل) أو اتنين (نصين).</p>' +
+      '<div class="card card--flat" style="max-height:44vh;overflow:auto">';
+    G.orderedMembers().forEach(function (m) {
+      var on = draft.indexOf(m.id) >= 0;
+      var full = draft.length >= 2 && !on;
+      html += '<button data-act="pick-name" data-id="' + m.id + '" data-idx="' + idx + '"' + (full ? ' disabled' : '') +
+        ' style="display:flex;align-items:center;gap:10px;width:100%;text-align:start;background:' + (on ? 'var(--surface-2)' : 'transparent') +
+        ';border:0;border-top:1px solid var(--line);padding:11px 2px;opacity:' + (full ? '.4' : '1') + '">' +
+        '<span style="flex:0 0 auto;width:22px;height:22px;display:grid;place-items:center;border-radius:6px;border:1.5px solid ' + (on ? 'var(--accent)' : 'var(--line-strong)') +
+        ';background:' + (on ? 'var(--accent)' : 'transparent') + ';color:#fff;font-size:13px;font-weight:800">' + (on ? '✓' : '') + '</span>' +
+        '<span style="flex:1 1 auto;font-weight:700;font-size:14px">' + esc(m.name) + '</span></button>';
+    });
+    html += '</div>' +
+      '<div class="btn-row"><button class="btn" data-act="save-month" data-idx="' + idx + '"' + (S.busy ? ' disabled' : '') + '>احفظ</button>' +
+      '<button class="btn btn--ghost" data-act="close-page">إلغاء</button></div>';
+    if (list.length > 1) {
+      html += '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="del-month" data-idx="' + idx + '">شيل الشهر ده</button></div>';
+    }
+    return html + '</div></div>';
   }
 
   function pageReceipt(url) {
@@ -2210,6 +2348,7 @@
     if (S.page) {
       if (S.page.type === 'member') return pageMember(S.page.id);
       if (S.page.type === 'order') return pageOrder();
+      if (S.page.type === 'month') return pageMonth();
       if (S.page.type === 'receipt') return pageReceipt(S.page.url);
       if (S.page.type === 'loading') return '<div class="boot">بنجيب الصورة…</div>';
       if (S.page.type === 'confirm') return pageConfirm();
@@ -2272,7 +2411,7 @@
       return;
     }
     if (act === 'back') { S.page = null; S.err = ''; render(); return; }
-    if (act === 'close-page') { S.page = null; render(); return; }
+    if (act === 'close-page') { S.page = null; S.draft = null; S.draftList = null; render(); return; }
     if (act === 'close-page-bg') { if (e.target === el) { S.page = null; render(); } return; }
 
     if (act === 'copy-code') {
@@ -2401,6 +2540,61 @@
       return;
     }
     if (act === 'move') { if (!G.isAdmin()) return; moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
+    if (act === 'edit-month') {
+      if (!G.isAdmin()) return;
+      S.draftList = S.draftList || null;
+      S.page = { type: 'month', idx: +el.getAttribute('data-idx') };
+      S.draft = null; render(); return;
+    }
+    if (act === 'pick-name') {
+      if (!G.isAdmin()) return;
+      var pi = +el.getAttribute('data-idx'), pid = el.getAttribute('data-id');
+      var plist = draftSchedule(), pe = plist[pi] || { m: '', ids: [] };
+      var pids = ((S.draft && S.draft.idx === pi) ? S.draft.ids : (pe.ids || [])).slice();
+      var at = pids.indexOf(pid);
+      if (at >= 0) pids.splice(at, 1);
+      else if (pids.length < 2) pids.push(pid);
+      S.draft = { idx: pi, ids: pids };
+      render(); return;
+    }
+    if (act === 'save-month') {
+      if (!G.isAdmin()) return;
+      var si = +el.getAttribute('data-idx');
+      var slist = draftSchedule().map(function (e) { return { m: e.m, ids: (e.ids || []).slice() }; });
+      var sids = ((S.draft && S.draft.idx === si) ? S.draft.ids : (slist[si] || {}).ids) || [];
+      if (!sids.length) { S.err = 'اختار اسم واحد على الأقل للشهر ده.'; render(); return; }
+      if (!slist[si] || !slist[si].m) { S.err = 'الشهر مش متحدد.'; render(); return; }
+      slist[si].ids = sids.slice(0, 2);
+      G.saveSchedule(slist, function (err) {
+        if (err) {
+          S.err = err.code === 'permission-denied' ? 'مش مسموح: لازم تحدّث الـRules في Firebase الأول.' : (err.message || String(err));
+          render(); return;
+        }
+        S.err = ''; S.page = null; S.draft = null; S.draftList = null; flash = 'اتحفظ'; render();
+      });
+      return;
+    }
+    if (act === 'del-month') {
+      if (!G.isAdmin()) return;
+      var di = +el.getAttribute('data-idx');
+      var dlist = draftSchedule().map(function (e) { return { m: e.m, ids: (e.ids || []).slice() }; });
+      if (dlist.length <= 1) { S.err = 'لازم شهر واحد على الأقل.'; render(); return; }
+      dlist.splice(di, 1);
+      G.saveSchedule(dlist, function (err) {
+        if (err) { S.err = err.message || String(err); render(); return; }
+        S.err = ''; S.page = null; S.draft = null; S.draftList = null; flash = 'اتشال الشهر'; render();
+      });
+      return;
+    }
+    if (act === 'add-month') {
+      if (!G.isAdmin()) return;
+      var alist = draftSchedule();
+      var lastM = alist.length ? alist[alist.length - 1].m : G.startKey();
+      alist.push({ m: ymAdd(lastM, 1), ids: [] });
+      S.page = { type: 'month', idx: alist.length - 1 };
+      S.draft = { idx: alist.length - 1, ids: [] };
+      render(); return;
+    }
 
     if (act === 'save-me') { doSaveMe(); return; }
     if (act === 'link-partner') { if (!G.isAdmin()) return; askLink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
