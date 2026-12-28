@@ -66,7 +66,9 @@ service cloud.firestore {
         && request.resource.data.adminUid == request.auth.uid
         && validCircle(request.resource.data, code);
 
-      allow update: if isMember(code)
+      // تعديل الجمعية (الاسم، المبلغ، عدد الأدوار، شهر البداية، الترتيب)
+      // للأدمن بس. العضو العادي مش بيقدر يغيّر أي حاجة في مستند الجمعية.
+      allow update: if isAdmin(code)
         && validCircle(request.resource.data, code)
         && request.resource.data.adminUid == resource.data.adminUid;
 

@@ -419,9 +419,15 @@
   function payOf(monthKey, id) { return paidMap(monthKey)[id] || null; }
   // العضو مغطّى في الشهر ده: عنده دفعة بنفسه، أو صاحب دوره سجّل نصيبه
   // (coversPartner على دفعة صاحب الدور).
+  // العضو دفع بنفسه الشهر ده؟ coverOnly = مستند بيسجّل نصيب الشريك بس،
+  // عشان صاحب الدور يقدر يسجّل شريكه ويرفع صورته قبل ما يدفع هو بنفسه.
+  function isPaidOwn(monthKey, id) {
+    var p = paidMap(monthKey)[id];
+    return !!(p && !p.coverOnly);
+  }
   function isCovered(monthKey, id) {
     var pm = paidMap(monthKey);
-    if (pm[id]) return true;
+    if (isPaidOwn(monthKey, id)) return true;
     var m = memberById(id);
     if (m && m.partner) {
       var a = pm[m.partner];
@@ -434,7 +440,7 @@
   function exemptTurn(monthKey) {
     var t = collectorTurn(monthKey), paid = false;
     if (!t) return null;
-    t.members.forEach(function (m) { if (paidMap(monthKey)[m.id]) paid = true; });
+    t.members.forEach(function (m) { if (isPaidOwn(monthKey, m.id)) paid = true; });
     return paid ? null : t;
   }
   function payersCount(monthKey) { return Math.max(0, count() - (exemptTurn(monthKey) ? 1 : 0)); }
@@ -613,6 +619,8 @@
 
   function saveSettings(patch, cb) {
     if (!S.code) return;
+    // إعدادات الجمعية والترتيب للأدمن بس.
+    if (!isAdmin()) { if (cb) cb(new Error('الإعدادات بتتظبط من الأدمن.')); return; }
     setBusy(true);
     db.collection('circles').doc(S.code).update(patch).then(function () {
       setBusy(false); if (cb) cb(null);
@@ -632,6 +640,7 @@
      الـRules بتسمح للأدمن بالحقل ده بس (partner) في جمعيته هو.
      وبنسجّب عدد الأدوار على عدد الأدوار الفعلي عشان الشهور تفضل مظبوطة. */
   function linkPartner(anchorUid, partnerUid, cb) {
+    if (!isAdmin()) { if (cb) cb(new Error('الدمج للأدمن بس.')); return; }
     if (!S.code || !S.uid) return;
     var after = Math.max(2, turnCount() - 1);
     setBusy(true);
@@ -647,6 +656,7 @@
   // فك الدمج: العضو يرجع دوره لوحده في آخر الترتيب، والشهور تزيد واحد.
   function unlinkPartner(uid, cb) {
     if (!S.code || !S.uid) return;
+    if (!isAdmin()) { if (cb) cb(new Error('فك الدمج للأدمن بس.')); return; }
     var after = turnCount() + 1;
     setBusy(true);
     db.collection('circles').doc(S.code).collection('members').doc(uid)
@@ -666,6 +676,7 @@
     setBusy(true);
     ref.set({
       uid: S.uid, month: monthKey, amount: amount(), coversPartner: !!on,
+      coverOnly: !isPaidOwn(monthKey, S.uid),
       paidAt: firebase.firestore.FieldValue.serverTimestamp()
     }, { merge: true }).then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
@@ -677,12 +688,20 @@
     if (!S.code || !S.uid) return;
     var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
     setBusy(true);
-    var op = paid
-      ? ref.set({
-          uid: S.uid, month: monthKey, amount: amount(),
-          paidAt: firebase.firestore.FieldValue.serverTimestamp()
-        }, { merge: true })
-      : ref.delete();
+    var cur = payOf(monthKey, S.uid);
+    var keepCover = !!(cur && cur.coversPartner);
+    var op;
+    if (paid) {
+      op = ref.set({
+        uid: S.uid, month: monthKey, amount: amount(), coverOnly: false,
+        paidAt: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+    } else if (keepCover) {
+      // شال دفعته بس لسه مسجّل نصيب شريكه: المستند يفضل، بس مش دفع.
+      op = ref.set({ coverOnly: true }, { merge: true });
+    } else {
+      op = ref.delete();
+    }
     op.then(function () { setBusy(false); if (cb) cb(null); })
       .catch(function (e) { setBusy(false); if (cb) cb(e); });
   }
@@ -697,8 +716,14 @@
       uid: S.uid, month: monthKey, amount: amount(),
       paidAt: firebase.firestore.FieldValue.serverTimestamp()
     };
-    if (slot === 2) { doc.hasReceipt2 = true; doc.receiptSize2 = size; }
-    else { doc.hasReceipt = true; doc.receiptSize = size; }
+    if (slot === 2) {
+      doc.hasReceipt2 = true; doc.receiptSize2 = size;
+      // صورة الشريك بتتخزن على مستند صاحب الدور: لو صاحب الدور لسه ما دفعش،
+      // المستند يفضل coverOnly ومش بيتحسب إنه دفع.
+      if (!isPaidOwn(monthKey, S.uid)) doc.coverOnly = true;
+    } else {
+      doc.hasReceipt = true; doc.receiptSize = size; doc.coverOnly = false;
+    }
     ref.set(doc, { merge: true }).then(function () { if (cb) cb(null); })
       .catch(function (e) { if (cb) cb(e); });
   }
@@ -933,7 +958,7 @@
     C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
     slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
     turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, collectorTurn: collectorTurn,
-    turnNames: turnNames, isCovered: isCovered, exemptTurn: exemptTurn, paidTurns: paidTurns,
+    turnNames: turnNames, isCovered: isCovered, isPaidOwn: isPaidOwn, exemptTurn: exemptTurn, paidTurns: paidTurns,
     collectedAmount: collectedAmount, payOf: payOf, receiptRef: receiptRef,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
@@ -1207,6 +1232,63 @@
     return html;
   }
 
+  /* سطر دفع لواحد في الدور: علامة الدفع (check box) + صورة التحويل بتاعته.
+     الدور اللي فيه شخص واحد بيشوف سطر واحد، والمشترك بيشوف سطرين — واحد
+     لكل واحد فيهم، كل واحد فيه علامته وصورته. */
+  function paySlot(monthKey, person, opt) {
+    opt = opt || {};
+    var cov = G.isCovered(monthKey, person.id);
+    var own = G.isPaidOwn(monthKey, person.id);
+    var ref = G.receiptRef(monthKey, person.id);
+    var sub;
+
+    if (own) {
+      var p = G.payOf(monthKey, person.id);
+      var tm = '';
+      if (p && p.paidAt && p.paidAt.toDate) {
+        var d = p.paidAt.toDate();
+        tm = ' · الساعة ' + ar(pad2s(d.getHours())) + ':' + ar(pad2s(d.getMinutes()));
+      }
+      sub = 'دفع بنفسه' + tm;
+    } else if (cov) {
+      sub = opt.mine ? 'متسجل — انت مغطّى' : 'سجّله صاحب الدور';
+    } else {
+      sub = opt.mine ? 'لسه ما دفعتش' : 'لسه ما دفعش';
+    }
+
+    var check;
+    if (opt.toggleAct === 'cover') {
+      check = '<button class="slot-check" data-act="cover" data-month="' + monthKey + '" data-on="' + (cov ? 0 : 1) +
+        '" aria-label="' + (cov ? 'شيل تسجيل الدفع' : 'سجّل الدفع') + '">' + (cov ? '✓' : '') + '</button>';
+    } else if (opt.toggleAct === 'toggle-me') {
+      check = '<button class="slot-check" data-act="toggle-me" data-paid="' + (cov ? 1 : 0) +
+        '" aria-label="' + (cov ? 'شيل علامة الدفع' : 'سجّل إنك دفعت') + '">' + (cov ? '✓' : '') + '</button>';
+    } else {
+      check = '<span class="slot-check slot-check--off" aria-hidden="true">' + (cov ? '✓' : '') + '</span>';
+    }
+
+    return '<div class="slot" data-paid="' + (cov ? 1 : 0) + '">' +
+      '<div class="slot-head">' + check +
+        '<div class="slot-who">' +
+          '<div class="slot-name">' + esc(person.name) +
+            (opt.tag ? ' <span class="slot-tag">' + opt.tag + '</span>' : '') + '</div>' +
+          '<div class="slot-sub">' + sub + '</div>' +
+        '</div>' +
+        (ref ? receiptBtn(monthKey, ref.uid, true, ref.slot, 'صورة') : '') +
+      '</div>' +
+      ((opt.canUpload || opt.note)
+        ? '<div class="slot-foot">' +
+            (opt.canUpload
+              ? '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey +
+                '" data-slot="' + (opt.uploadSlot || 1) + '">' +
+                (ref ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل') + '</button>'
+              : '') +
+            (opt.note ? '<span class="slot-amt">' + opt.note + '</span>' : '') +
+          '</div>'
+        : '') +
+      '</div>';
+  }
+
   function myPayCard(monthKey) {
     var m = G.me();
     if (!m) return '';
@@ -1221,45 +1303,50 @@
         'مش مطلوب منكو دفع، والباقيين بيحوّلوا ليكو.</div>';
     }
 
-    var pay = G.payOf(monthKey, S.uid);
-    var paid = !!pay;
-    var html = '<div class="card">' +
-      '<div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
-      '<b class="' + (paid ? 'good' : 'warn') + '">' + (paid ? 'متسجل ✓' : 'لسه') + '</b></div>';
-    if (partner) {
-      html += '<div class="pair-note">الدور ده فيه اتنين: نصيبك ' + moneyS(share) + ' ج، ونصيب ' +
-        esc(firstName(partner.name)) + ' ' + moneyS(share) + ' ج.</div>';
-    }
-    html += '<div class="btn-row" style="margin-top:0">' +
-        '<button class="btn ' + (paid ? 'btn--ghost' : 'btn--green') + ' btn--small" data-act="toggle-me" data-paid="' + (paid ? 1 : 0) + '">' +
-          (paid ? 'شيل علامة الدفع' : 'سجّل إنك دفعت') + '</button>' +
-        '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="1">' +
-          (pay && pay.hasReceipt ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل') + '</button>' +
-      '</div>';
-
-    // بلوك الشريك: للأساسي بس، وبيشتغل بعد ما هو يسجّل دفعته.
-    if (partner && !m.partner) {
-      var ppay = G.payOf(monthKey, partner.id);
-      var covered = ppay ? true : !!(pay && pay.coversPartner);
-      var pref = G.receiptRef(monthKey, partner.id);
-      html += '<div class="partner-box">' +
-        '<div class="hrow"><span>نصيب ' + esc(firstName(partner.name)) + '</span>' +
-        '<b class="' + (covered ? 'good' : 'warn') + '">' + (covered ? 'دفع ✓' : 'لسه') + '</b></div>' +
-        '<div class="btn-row" style="margin-top:10px">' +
-          (ppay
-            ? '<span class="hint">دفع من موبايله</span>'
-            : (covered
-                ? '<button class="btn btn--ghost btn--small" data-act="cover" data-month="' + monthKey + '" data-on="0">شيل تسجيل نصيبه</button>'
-                : '<button class="btn btn--ghost btn--small" data-act="cover" data-month="' + monthKey + '" data-on="1"' + (paid ? '' : ' disabled') + '>سجّل إنه دفع</button>')) +
-          (pref ? '' : '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="2"' + (paid ? '' : ' disabled') + '>ارفع صورته</button>') +
-        '</div>' +
-        (!paid ? '<div class="hint" style="margin-top:8px">سجّل دفعتك الأول، وبعدها تقدر تسجّل نصيبه وترفع صورته.</div>' : '') +
+    // دور لوحده: سطر واحد.
+    if (!partner) {
+      var mine = G.isPaidOwn(monthKey, S.uid);
+      return '<div class="card">' +
+        '<div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
+        '<b class="' + (mine ? 'good' : 'warn') + '">' + (mine ? 'متسجل ✓' : 'لسه') + '</b></div>' +
+        paySlot(monthKey, m, { mine: true, toggleAct: 'toggle-me', canUpload: true, uploadSlot: 1 }) +
         '</div>';
     }
-    if (m.partner) {
-      var an = G.memberById(m.partner);
-      html += '<div class="hint" style="margin-top:10px">انت في دور ' + esc(an ? an.name : '—') + '، ونصيبك ' + moneyS(share) + ' ج.</div>';
-    }
+
+    // دور مشترك: سطرين — واحد ليك وواحد لشريكك.
+    var anchor = t.anchor, iAmAnchor = anchor.id === S.uid;
+    var covered = 0;
+    t.members.forEach(function (x) { if (G.isCovered(monthKey, x.id)) covered++; });
+
+    var html = '<div class="card">' +
+      '<div class="hrow"><span>دفع الشهر ده</span>' +
+      '<b class="' + (covered === t.members.length ? 'good' : 'warn') + '">' +
+      ar(covered) + ' من ' + ar(t.members.length) + '</b></div>' +
+      '<div class="pair-note">الدور ده حصة واحدة، ونصيب كل واحد ' + moneyS(share) + ' ج.</div>';
+
+    t.members.forEach(function (p) {
+      var isMe = p.id === S.uid;
+      var ppaid = G.isPaidOwn(monthKey, p.id);
+      var o = { mine: isMe, note: 'نصيبه ' + moneyS(share) + ' ج' };
+      var cov = G.isCovered(monthKey, p.id);
+      if (isMe) {
+        o.canUpload = true; o.uploadSlot = 1; o.tag = 'ده انت';
+        // لو صاحب الدور سجّل نصيبه، العلامة بتتعرض مقفولة (هو اللي يشيلها).
+        if (!(cov && !ppaid)) o.toggleAct = 'toggle-me';
+      } else if (iAmAnchor && !ppaid) {
+        o.toggleAct = 'cover'; o.canUpload = true; o.uploadSlot = 2; o.tag = 'شريكك';
+      } else if (iAmAnchor) {
+        o.tag = 'شريكك';
+      } else {
+        o.tag = 'صاحب الدور';
+      }
+      html += paySlot(monthKey, p, o);
+    });
+
+    html += '<div class="hint" style="margin-top:10px">' + (iAmAnchor
+      ? 'انت صاحب الدور: تقدر تسجّل نصيب ' + esc(firstName(partner.name)) + ' وترفع صورته من هنا لو دفع معاك.'
+      : 'انت في دور ' + esc(anchor.name) + '، ونصيبك ' + moneyS(share) + ' ج. ' +
+        esc(firstName(anchor.name)) + ' هو اللي يسجّل نصيبك.') + '</div>';
     return html + '</div>';
   }
 
@@ -1308,16 +1395,20 @@
         '</li>';
     }
 
+    // الدور المشترك بيقعد في صف واحد، وتحته سطر لكل واحد فيه: علامة الدفع
+    // وصورة التحويل بتاعته — زي كارت الدفع بالظبط.
     var rows = t.members.map(function (x) {
+      var isMe = x.id === S.uid;
+      var ppaid = G.isPaidOwn(monthKey, x.id);
+      var o = { mine: isMe };
       var cov = G.isCovered(monthKey, x.id);
-      var own = G.payOf(monthKey, x.id);
-      var ref = G.receiptRef(monthKey, x.id);
-      var who = own ? 'دفع' : (cov ? 'مسجّل عند ' + firstName(t.anchor.name) : 'لسه');
-      return '<div class="tmem" data-paid="' + (cov ? 1 : 0) + '">' +
-        '<span class="tmem-name">' + esc(x.name) + (x.id === S.uid ? ' (انت)' : '') + '</span>' +
-        '<span class="tmem-state">' + who + '</span>' +
-        (ref ? receiptBtn(monthKey, ref.uid, true, ref.slot, 'صورة') : '') +
-        '</div>';
+      if (isMe) {
+        o.canUpload = true; o.uploadSlot = 1; o.tag = 'ده انت';
+        if (!(cov && !ppaid)) o.toggleAct = 'toggle-me';
+      } else if (t.anchor.id === S.uid && !ppaid) {
+        o.toggleAct = 'cover'; o.canUpload = true; o.uploadSlot = 2;
+      }
+      return paySlot(monthKey, x, o);
     }).join('');
 
     return '<li class="prow prow--group" data-paid="' + (st.done ? 1 : 0) + '" data-me="' + (mine ? 1 : 0) + '">' +
@@ -1450,7 +1541,7 @@
     });
 
     html += '<div class="btn-row"><button class="btn btn--ghost btn--small" data-act="share-code">ابعت كود الجمعية</button>' +
-      '<button class="btn btn--ghost btn--small" data-act="order">ترتيب الشهور</button></div>';
+      (admin ? '<button class="btn btn--ghost btn--small" data-act="order">ترتيب الشهور</button>' : '') + '</div>';
     return html + sign();
   }
 
@@ -1502,8 +1593,19 @@
     var m = G.me();
 
     var html = topbar() + '<h2 class="page-title">الإعداد</h2>' + banner() + busyLine();
-    html += '<p class="lead">الأساسيات: المبلغ، عدد الأعضاء، وشهر البداية. الباقي بتحسبه لوحدها.</p>';
+    var admin = G.isAdmin();
+    html += '<p class="lead">' + (admin
+      ? 'الأساسيات: المبلغ، عدد الأعضاء، وشهر البداية. الباقي بتحسبه لوحدها.'
+      : 'الأساسيات بتتظبط من أدمن الجمعية.') + '</p>';
 
+    if (!admin) {
+      html += '<div class="card">' +
+        '<div class="hrow"><span>اسم الجمعية</span><b>' + esc(c.name || 'بدون اسم') + '</b></div>' +
+        '<div class="hrow"><span>المبلغ الشهري</span><b>' + money(G.amount()) + ' ج</b></div>' +
+        '<div class="hrow"><span>عدد الأدوار</span><b>' + ar(G.count()) + '</b></div>' +
+        '<div class="hrow"><span>شهر البداية</span><b>' + ymLabel(G.startKey()) + '</b></div>' +
+        '<div class="hint" style="margin-top:10px">تعديل الإعدادات والأدوار على الأدمن بس.</div></div>';
+    } else {
     html += '<div class="card form">' +
       '<div class="field"><label for="f-name">اسم الجمعية (اختياري)</label>' +
       '<input class="inp inp--text" id="f-name" type="text" maxlength="40" placeholder="مثال: جمعية الشغل" value="' + esc(c.name || '') + '"></div>' +
@@ -1520,6 +1622,7 @@
         return '<option value="' + yr + '"' + (yr === y ? ' selected' : '') + '>' + ar(yr) + '</option>';
       }).join('') + '</select></div></div>' +
       '</div>';
+    }
 
     html += codeCard();
 
@@ -1632,6 +1735,7 @@
   }
 
   function pageOrder() {
+    if (!G.isAdmin()) return screenMembers();
     var ts = G.turns();
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
       '<h2 class="page-title">ترتيب الشهور</h2>' + banner() +
@@ -1807,11 +1911,11 @@
     if (act === 'open-member') { S.page = { type: 'member', id: el.getAttribute('data-id') }; S._top = true; render(); return; }
     if (act === 'order') { S.page = { type: 'order' }; render(); return; }
 
-    if (act === 'move') { moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
+    if (act === 'move') { if (!G.isAdmin()) return; moveMember(el.getAttribute('data-id'), +el.getAttribute('data-dir')); return; }
 
     if (act === 'save-me') { doSaveMe(); return; }
-    if (act === 'link-partner') { askLink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
-    if (act === 'unlink-partner') { askUnlink(el.getAttribute('data-id')); return; }
+    if (act === 'link-partner') { if (!G.isAdmin()) return; askLink(el.getAttribute('data-id'), el.getAttribute('data-anchor')); return; }
+    if (act === 'unlink-partner') { if (!G.isAdmin()) return; askUnlink(el.getAttribute('data-id')); return; }
     if (act === 'cover') {
       var cMonth = el.getAttribute('data-month'), cOn = el.getAttribute('data-on') === '1';
       G.coverPartner(cMonth, cOn, function (err) {
