@@ -204,7 +204,9 @@
                  linkedTo: v.linkedTo || '', claimTo: v.claimTo || '',
                  joinedAt: v.joinedAt || null };
       });
-      patchEntry(code, { members: q.size }); // عشان العدد في الليستة يفضل صح
+      // الحسابات المربوطة مش أعضاء: بنعدّ الناس بس
+      var people = q.docs.filter(function (d) { return !(d.data() || {}).linkedTo; }).length;
+      patchEntry(code, { members: people });
       tryClaim();
       render();
     }, function (e) { S.conn = 'off'; S.err = friendly(e); render(); }));
@@ -315,11 +317,14 @@
   // حسب وقت الانضمام. كده الانضمام مش محتاج يكتب على مستند الجمعية.
   function orderedMembers() {
     var byId = {}, listed = [], rest = [];
-    S.members.forEach(function (m) { byId[m.id] = m; });
+    // الحساب المربوط (جهاز تاني لنفس الشخص) مش عضو: مش بياخد دور،
+    // ومش بيظهر في لستة الأعضاء ولا في العدّ ولا في السجل.
+    var people = S.members.filter(function (m) { return !m.linkedTo; });
+    people.forEach(function (m) { byId[m.id] = m; });
     (C().order || []).forEach(function (id) {
       if (byId[id] && !listed.some(function (x) { return x.id === id; })) listed.push(byId[id]);
     });
-    S.members.slice().sort(function (a, b) {
+    people.slice().sort(function (a, b) {
       var ta = a.joinedAt && a.joinedAt.seconds ? a.joinedAt.seconds : 0;
       var tb = b.joinedAt && b.joinedAt.seconds ? b.joinedAt.seconds : 0;
       if (ta !== tb) return ta - tb;
@@ -461,6 +466,11 @@
       });
   }
 
+  function linkedAccounts(id) {
+    var out = [];
+    S.members.forEach(function (m) { if (m.linkedTo === id) out.push(m); });
+    return out;
+  }
   function pendingClaims() {
     var out = [];
     S.members.forEach(function (m) {
@@ -1093,7 +1103,8 @@
     turns: turns, turnCount: turnCount, turnOfMember: turnOfMember, collectorTurn: collectorTurn,
     turnNames: turnNames, isCovered: isCovered, isPaidOwn: isPaidOwn, exemptTurn: exemptTurn, paidTurns: paidTurns,
     idsOf: idsOf, isLinked: isLinked, isPendingClaim: isPendingClaim, selfDoc: selfDoc,
-    matchOf: matchOf, tryClaim: tryClaim, armClaimCheck: armClaimCheck, pendingClaims: pendingClaims, approveClaim: approveClaim,
+    matchOf: matchOf, tryClaim: tryClaim, armClaimCheck: armClaimCheck, pendingClaims: pendingClaims,
+    linkedAccounts: linkedAccounts, approveClaim: approveClaim,
     rejectClaim: rejectClaim, unlinkIdentity: unlinkIdentity,
     collectedAmount: collectedAmount, payOf: payOf, receiptRef: receiptRef,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
@@ -1716,6 +1727,13 @@
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
+        (function () {
+          var extra = G.linkedAccounts(m.id);
+          if (!extra.length) return '';
+          return '<div class="mcard-line"><span class="muted">فيه جهاز تاني مربوط</span>' +
+            (admin ? '<button class="mcard-x" style="color:var(--accent)" data-act="unlink-identity" data-id="' + extra[0].id + '">افصل الجهاز</button>' : '') +
+            '</div>';
+        })() +
         (mine
           ? '<button class="mcard-x" data-act="remove-me">اخرج من الجمعية</button>'
           : (admin ? '<button class="mcard-x" data-act="remove-member" data-id="' + m.id + '" data-name="' + esc(m.name) + '">شيله من الجمعية</button>' : '')) +
