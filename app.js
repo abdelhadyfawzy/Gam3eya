@@ -189,7 +189,9 @@
     unsubs.push(ref.collection('members').onSnapshot(function (q) {
       S.members = q.docs.map(function (d) {
         var v = d.data() || {};
-        return { id: d.id, name: v.name || '', phone: v.phone || '', joinedAt: v.joinedAt || null };
+        // name2 / phone2: الشخص التاني في نفس الدور (اختياري).
+        return { id: d.id, name: v.name || '', phone: v.phone || '',
+                 name2: v.name2 || '', phone2: v.phone2 || '', joinedAt: v.joinedAt || null };
       });
       patchEntry(code, { members: q.size }); // عشان العدد في الليستة يفضل صح
       render();
@@ -329,6 +331,23 @@
     for (i = 0; i < S.members.length; i++) if (S.members[i].id === S.uid) return S.members[i];
     return null;
   }
+
+  /* الدور ممكن يشيل شخصين. المستند واحد (نفس العضو): اسم ورقم أساسي،
+     واسم ورقم تاني اختياري. ليه مستند واحد؟ لأن الـ Rules بتسمح للعضو
+     يكتب على مستنده هو بس، فاللي بيدير الدور هو اللي بيرفع الصورتين. */
+  function slotPeople(m) {
+    var out = [];
+    if (!m) return out;
+    if (m.name) out.push({ name: m.name, phone: m.phone || '' });
+    if (m.name2) out.push({ name: m.name2, phone: m.phone2 || '' });
+    return out;
+  }
+  function slotNames(m) {
+    var out = [];
+    slotPeople(m).forEach(function (x) { out.push(x.name); });
+    return out.join(' و ');
+  }
+  function isPair(m) { return !!(m && m.name2); }
   function paidMap(monthKey) { return S.payments[monthKey] || {}; }
   // صاحب الدور في الشهر مايدفعش. بس لو عنده دفعة متسجلة للشهر ده (بيانات قديمة)
   // بنعتبره دافع عادي، عشان الأرقام تفضل مطابقة للدفعات اللي فعلاً متسجلة.
@@ -520,13 +539,17 @@
 
   // الدفعة نفسها بتشيل علامة بس (hasReceipt)، والصورة في مستند لوحده
   // عشان فتح الشهر ما ينزّلش صور حد.
-  function setReceiptFlag(monthKey, size, cb) {
+  // slot = 1 أو 2: الدور اللي فيه اتنين ليه صورتين، وكل واحدة ليها علامتها.
+  function setReceiptFlag(monthKey, size, slot, cb) {
+    if (typeof slot === 'function') { cb = slot; slot = 1; }
     var ref = db.collection('circles').doc(S.code).collection('payments').doc(payId(monthKey, S.uid));
-    ref.set({
+    var doc = {
       uid: S.uid, month: monthKey, amount: amount(),
-      hasReceipt: true, receiptSize: size,
       paidAt: firebase.firestore.FieldValue.serverTimestamp()
-    }, { merge: true }).then(function () { if (cb) cb(null); })
+    };
+    if (slot === 2) { doc.hasReceipt2 = true; doc.receiptSize2 = size; }
+    else { doc.hasReceipt = true; doc.receiptSize = size; }
+    ref.set(doc, { merge: true }).then(function () { if (cb) cb(null); })
       .catch(function (e) { if (cb) cb(e); });
   }
 
@@ -575,42 +598,67 @@
     } catch (e) { cb(null); }
   }
 
-  var RECEIPT_LIMIT = 900 * 1024; // ٩٠٠ كيلو، والحد الأقصى للمستند ١ ميجا
+  var RECEIPT_LIMIT = 900 * 1024;       // ٩٠٠ كيلو للصورة الواحدة (حد المستند ١ ميجا)
+  var RECEIPT_PAIR_LIMIT = 430 * 1024;  // دور فيه اتنين: صورتين في نفس المستند
 
-  function uploadReceipt(file, monthKey, cb) {
+  /* رفع صورة التحويل.
+     slot = 1 أو 2 (الدور اللي فيه شخصين ليه صورتين). بنقرا المستند الأول
+     عشان صورة الشخص التاني ما تتمسحش، وبعدين بنكتب الاتنين مع بعض. */
+  function uploadReceipt(file, monthKey, slot, cb) {
+    if (typeof slot === 'function') { cb = slot; slot = 1; }
+    slot = slot === 2 ? 2 : 1;
     setBusy(true);
-    shrinkImage(file, function (dataUrl) {
-      if (!dataUrl) { setBusy(false); cb(new Error('مش قادر أقرا الصورة دي. جرّب صورة تانية.')); return; }
-      if (dataUrl.length > RECEIPT_LIMIT) {
-        setBusy(false);
-        cb(new Error('الصورة لسه كبيرة (' + Math.round(dataUrl.length / 1024) + ' كيلو). صوّر الشاشة من بعيد شوية أو قصّها وجرّب تاني.'));
-        return;
-      }
-      var ref = db.collection('circles').doc(S.code).collection('receipts').doc(payId(monthKey, S.uid));
-      ref.set({
-        uid: S.uid, month: monthKey, dataUrl: dataUrl, size: dataUrl.length,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp()
-      }).then(function () {
-        return new Promise(function (res, rej) {
-          setReceiptFlag(monthKey, dataUrl.length, function (e) { e ? rej(e) : res(); });
-        });
-      }).then(function () {
-        receiptCache[payId(monthKey, S.uid)] = dataUrl;
-        setBusy(false); cb(null);
-      }).catch(function (e) { setBusy(false); cb(e); });
-    });
+    var ref = db.collection('circles').doc(S.code).collection('receipts').doc(payId(monthKey, S.uid));
+    ref.get().then(function (snap) {
+      var cur = (snap && snap.exists && snap.data()) || {};
+      var other = slot === 2 ? (cur.dataUrl || '') : (cur.dataUrl2 || '');
+      var limit = other ? RECEIPT_PAIR_LIMIT : RECEIPT_LIMIT;
+      shrinkImage(file, function (dataUrl) {
+        if (!dataUrl) { setBusy(false); cb(new Error('مش قادر أقرا الصورة دي. جرّب صورة تانية.')); return; }
+        if (dataUrl.length > limit) {
+          setBusy(false);
+          cb(new Error('الصورة لسه كبيرة (' + Math.round(dataUrl.length / 1024) + ' كيلو). صوّر الشاشة من بعيد شوية أو قصّها وجرّب تاني.'));
+          return;
+        }
+        var doc = {
+          uid: S.uid, month: monthKey, dataUrl: '', size: 0,
+          createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        };
+        if (slot === 2) {
+          doc.dataUrl = other; doc.size = other ? (cur.size || 0) : 0;
+          doc.dataUrl2 = dataUrl; doc.size2 = dataUrl.length;
+        } else {
+          doc.dataUrl = dataUrl; doc.size = dataUrl.length;
+          if (other) { doc.dataUrl2 = other; doc.size2 = cur.size2 || 0; }
+        }
+        ref.set(doc, { merge: true }).then(function () {
+          return new Promise(function (res, rej) {
+            setReceiptFlag(monthKey, dataUrl.length, slot, function (e) { e ? rej(e) : res(); });
+          });
+        }).then(function () {
+          receiptCache[receiptKey(monthKey, S.uid, 1)] = doc.dataUrl;
+          if (doc.dataUrl2) receiptCache[receiptKey(monthKey, S.uid, 2)] = doc.dataUrl2;
+          setBusy(false); cb(null);
+        }).catch(function (e) { setBusy(false); cb(e); });
+      });
+    }).catch(function (e) { setBusy(false); cb(e); });
   }
 
   // كاش الصور في الذاكرة للجلسة: الصورة بتتنزّل لما حد يدوس عليها بس.
   var receiptCache = {};
-  function openReceipt(monthKey, uid, done) {
-    var key = payId(monthKey, uid);
+  function receiptKey(monthKey, uid, slot) { return payId(monthKey, uid) + (slot === 2 ? '#2' : ''); }
+  function openReceipt(monthKey, uid, slot, done) {
+    if (typeof slot === 'function') { done = slot; slot = 1; }
+    slot = slot === 2 ? 2 : 1;
+    var key = receiptKey(monthKey, uid, slot);
     if (receiptCache[key]) { done(null, receiptCache[key]); return; }
-    db.collection('circles').doc(S.code).collection('receipts').doc(key).get()
+    db.collection('circles').doc(S.code).collection('receipts').doc(payId(monthKey, uid)).get()
       .then(function (snap) {
-        if (!snap.exists || !snap.data() || !snap.data().dataUrl) { done(new Error('مفيش صورة محفوظة للشهر ده.')); return; }
-        receiptCache[key] = snap.data().dataUrl;
-        done(null, receiptCache[key]);
+        var d = (snap && snap.exists && snap.data()) || null;
+        var url = d ? (slot === 2 ? d.dataUrl2 : d.dataUrl) : '';
+        if (!url) { done(new Error('مفيش صورة محفوظة للشهر ده.')); return; }
+        receiptCache[key] = url;
+        done(null, url);
       }).catch(function (e) { done(e); });
   }
 
@@ -712,6 +760,7 @@
     cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach, myLast: myLast,
     savedList: savedList, saveCircle: saveCircle, dropCircle: dropCircle, lastOpened: lastOpened,
     C: C, amount: amount, count: count, startKey: startKey, lastKey: lastKey,
+    slotPeople: slotPeople, slotNames: slotNames, isPair: isPair,
     setupReady: setupReady, orderedMembers: orderedMembers, turnIndex: turnIndex,
     memberMonth: memberMonth, collectorOf: collectorOf, me: me, paidMap: paidMap,
     paidCount: paidCount, exemptId: exemptId, payersCount: payersCount,
@@ -937,6 +986,7 @@
   function collectorCard(monthKey) {
     var c = G.C();
     var col = G.collectorOf(monthKey);
+    var people = G.slotPeople(col);
     var pot = G.amount() * G.payersCount(monthKey);
     var got = G.paidCount(monthKey) * G.amount();
     var left = Math.max(0, pot - got);
@@ -948,11 +998,17 @@
       (col && col.id === S.uid ? '<span class="chip">ده انت</span>' : '') + '</div>';
 
     if (col) {
-      html += '<div class="collect-name">' + esc(col.name) + '</div>';
-      html += '<div class="ipay-box"><div class="ipay-l"><span>انستاباي</span>' +
-        '<div class="ipay-num">' + esc(col.phone || '—') + '</div></div>' +
-        (col.phone ? '<button class="ipay-copy" data-act="copy-phone" data-phone="' + esc(col.phone) + '">انسخ</button>' : '') +
-        '</div>';
+      html += '<div class="collect-name">' + esc(G.slotNames(col)) + '</div>';
+      html += people.map(function (p, i) {
+        return '<div class="ipay-box' + (i ? ' ipay-box--second' : '') + '">' +
+          '<div class="ipay-l"><span>انستاباي' + (people.length > 1 ? ' · ' + esc(p.name) : '') + '</span>' +
+          '<div class="ipay-num">' + esc(p.phone || '—') + '</div></div>' +
+          (p.phone ? '<button class="ipay-copy" data-act="copy-phone" data-phone="' + esc(p.phone) + '">انسخ</button>' : '') +
+          '</div>';
+      }).join('');
+      if (people.length > 1) {
+        html += '<div class="pair-note">الدور ده فيه اتنين، والقبض بيتقسم بينهم.</div>';
+      }
     } else {
       html += '<div class="collect-name">لسه محدش</div>' +
         '<div class="ipay-box"><div class="ipay-l"><span>انستاباي</span>' +
@@ -976,30 +1032,46 @@
   function myPayCard(monthKey) {
     var m = G.me();
     if (!m) return '';
+    var people = G.slotPeople(m);
+    var pair = people.length > 1;
     if (G.exemptId(monthKey) === S.uid) {
-      return '<div class="card card--note"><b>انت صاحب الدور الشهر ده.</b><br>' +
-        'مش مطلوب منك دفع، والباقيين بيحوّلوا ليك.</div>';
+      return '<div class="card card--note"><b>' + (pair ? 'انتو الاتنين أصحاب الدور الشهر ده.' : 'انت صاحب الدور الشهر ده.') + '</b><br>' +
+        'مش مطلوب منكو دفع، والباقيين بيحوّلوا ليكو.</div>';
     }
     var pay = G.paidMap(monthKey)[S.uid];
     var paid = !!pay;
-    return '<div class="card">' +
+    var nRec = (pay && pay.hasReceipt ? 1 : 0) + (pay && pay.hasReceipt2 ? 1 : 0);
+    var html = '<div class="card">' +
       '<div class="hrow" style="margin-bottom:10px"><span>دفعت الشهر ده؟</span>' +
-      '<b class="' + (paid ? 'good' : 'warn') + '">' + (paid ? 'متسجل ✓' : 'لسه') + '</b></div>' +
-      '<div class="btn-row" style="margin-top:0">' +
+      '<b class="' + (paid ? 'good' : 'warn') + '">' + (paid ? 'متسجل ✓' : 'لسه') + '</b></div>';
+    if (pair) {
+      html += '<div class="pair-note">الدور ده فيه اتنين: كل واحد بيرفع صورة تحويله، والصورتين بيشوفهم الكل.</div>';
+    }
+    html += '<div class="btn-row" style="margin-top:0">' +
         '<button class="btn ' + (paid ? 'btn--ghost' : 'btn--green') + ' btn--small" data-act="toggle-me" data-paid="' + (paid ? 1 : 0) + '">' +
           (paid ? 'شيل علامة الدفع' : 'سجّل إنك دفعت') + '</button>' +
-        '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '">' +
-          (pay && pay.receiptUrl ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل') + '</button>' +
-      '</div>' +
-      (pay && pay.hasReceipt
-        ? '<div style="margin-top:10px;font-size:11.5px;color:var(--ink-3)">صورة التحويل مرفوعة ✓ — دوس على «صورة» في اللستة تحت تشوفها.</div>'
-        : '') +
+        '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="1">' +
+          (pair ? 'صورة ' + esc(firstName(people[0].name))
+                : (pay && pay.receiptUrl ? 'غيّر صورة التحويل' : 'ارفع صورة التحويل')) + '</button>' +
       '</div>';
+    if (pair) {
+      html += '<div class="btn-row" style="margin-top:8px">' +
+        '<button class="btn btn--ghost btn--small" data-act="upload" data-month="' + monthKey + '" data-slot="2">' +
+          'صورة ' + esc(firstName(people[1].name)) + '</button></div>';
+    }
+    if (nRec) {
+      html += '<div style="margin-top:10px;font-size:11.5px;color:var(--ink-3)">' +
+        (pair ? 'صور التحويل المرفوعة: ' + ar(nRec) + ' من ' + ar(2) : 'صورة التحويل مرفوعة ✓') +
+        ' · دوس على «' + (pair ? '١ / ٢' : 'صورة') + '» في اللستة تحت تشوفها.</div>';
+    }
+    return html + '</div>';
   }
 
-  function receiptBtn(monthKey, uid, has) {
+  function firstName(s) { return String(s || '').trim().split(' ')[0]; }
+
+  function receiptBtn(monthKey, uid, has, slot, label) {
     if (!has) return '';
-    return '<button class="receipt receipt--btn" data-act="receipt" data-month="' + monthKey + '" data-uid="' + uid + '" aria-label="صورة التحويل">صورة</button>';
+    return '<button class="receipt receipt--btn" data-act="receipt" data-month="' + monthKey + '" data-uid="' + uid + '" data-slot="' + (slot || 1) + '" aria-label="صورة التحويل">' + esc(label || 'صورة') + '</button>';
   }
 
   function paidList(monthKey) {
@@ -1014,10 +1086,16 @@
         var d = p.paidAt.toDate();
         t = 'الساعة ' + ar(pad2s(d.getHours())) + ':' + ar(pad2s(d.getMinutes()));
       }
+      var pair = G.isPair(m);
+      var nRec = (p.hasReceipt ? 1 : 0) + (p.hasReceipt2 ? 1 : 0);
+      var sub = pair
+        ? (nRec === 2 ? 'الصورتين اتحمّلوا' : (nRec === 1 ? 'صورة واحدة من اتنين' : 'من غير صور'))
+        : (p.hasReceipt ? 'رفع صورة التحويل' : 'من غير صورة');
       html += '<li class="prow" data-paid="1" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
-        receiptBtn(monthKey, m.id, !!p.hasReceipt) +
-        '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
-        '<div class="p-sub">' + (p.hasReceipt ? 'رفع صورة التحويل' : 'من غير صورة') + (t ? ' · ' + t : '') + '</div></div>' +
+        receiptBtn(monthKey, m.id, !!p.hasReceipt, 1, pair ? '١' : 'صورة') +
+        receiptBtn(monthKey, m.id, !!p.hasReceipt2, 2, '٢') +
+        '<div class="prow-main"><div class="p-name' + (pair ? ' p-name--pair' : '') + '">' + esc(G.slotNames(m)) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
+        '<div class="p-sub">' + sub + (t ? ' · ' + t : '') + '</div></div>' +
         '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--green)">' + money(G.amount()) + ' ج</div>' +
         '</li>';
     });
@@ -1033,7 +1111,7 @@
     var html = '<h3 class="sec-title">لسه ما دفعوش <span class="count">' + ar(list.length) + '</span></h3><ul class="rows">';
     list.forEach(function (m) {
       html += '<li class="prow" data-paid="0" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
-        '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
+        '<div class="prow-main"><div class="p-name' + (G.isPair(m) ? ' p-name--pair' : '') + '">' + esc(G.slotNames(m)) + (m.id === S.uid ? ' (انت)' : '') + '</div>' +
         '<div class="p-sub">' + (G.memberMonth(m.id) ? 'دوره ' + ymName(G.memberMonth(m.id)) : '') + '</div></div>' +
         '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--ink-3)">' + money(G.amount()) + ' ج</div>' +
         '</li>';
@@ -1048,9 +1126,9 @@
     if (!m) return '';
     return '<h3 class="sec-title">صاحب الدور</h3><ul class="rows">' +
       '<li class="prow prow--exempt" data-me="' + (m.id === S.uid ? 1 : 0) + '">' +
-      '<div class="prow-main"><div class="p-name">' + esc(m.name) + (m.id === S.uid ? ' (انت)' : '') +
-      ' <span class="tag">مش بيدفع</span></div>' +
-      '<div class="p-sub">بيقبض الشهر ده</div></div>' +
+      '<div class="prow-main"><div class="p-name' + (G.isPair(m) ? ' p-name--pair' : '') + '">' + esc(G.slotNames(m)) + (m.id === S.uid ? ' (انت)' : '') +
+      ' <span class="tag">' + (G.isPair(m) ? 'مش بيدفعوا' : 'مش بيدفع') + '</span></div>' +
+      '<div class="p-sub">' + (G.isPair(m) ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده') + '</div></div>' +
       '<div class="m-amt" style="font-family:var(--font-head);font-weight:800;color:var(--ink-3)">معفي</div>' +
       '</li></ul>';
   }
@@ -1102,8 +1180,10 @@
         '<button class="btn" data-act="tab" data-tab="setup">روح للإعداد</button>' + sign();
     }
 
-    html += '<p class="lead">' + ar(list.length) + ' من ' + ar(G.count()) + ' أعضاء.<br>' +
-      'كل واحد بيدفع ' + money(G.amount()) + ' ج في الشهر، وفي شهره هو مايدفعش وياخد القبض ' +
+    var pairs = list.filter(function (m) { return G.isPair(m); }).length;
+    html += '<p class="lead">' + ar(list.length) + ' من ' + ar(G.count()) + ' أدوار' +
+      (pairs ? ' · فيهم ' + ar(pairs) + ' دور فيه شخصين' : '') + '.<br>' +
+      'كل دور بيدفع ' + money(G.amount()) + ' ج في الشهر، وفي شهره مايدفعش وياخد القبض ' +
       money(G.amount() * Math.max(0, G.count() - 1)) + ' ج.</p>';
 
     if (!list.length) {
@@ -1119,11 +1199,12 @@
       var mine = m.id === S.uid;
       // div مش button، عشان جواه زرار الإزالة (زرار جوه زرار مش صح)
       html += '<div class="mcard" data-act="open-member" data-id="' + m.id + '">' +
-        '<div class="mcard-top"><span class="mcard-name">' + esc(m.name) + (mine ? ' (انت)' : '') + '</span>' +
+        '<div class="mcard-top"><span class="mcard-name">' + esc(G.slotNames(m)) + (mine ? ' (انت)' : '') +
+        (G.isPair(m) ? ' <span class="tag">دور فيه شخصين</span>' : '') + '</span>' +
         '<span class="mcard-turn"' + (mk === S.month ? ' data-now="1"' : '') + '>' +
-        (mk === S.month ? 'بيقبض الشهر ده' : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1))) + '</span></div>' +
+        (mk === S.month ? (G.isPair(m) ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده') : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4)) : 'دور ' + ar(i + 1))) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
-        '<span class="muted phone">' + esc(m.phone || '—') + '</span></div>' +
+        '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
         (mine
           ? '<button class="mcard-x" data-act="remove-me">اخرج من الجمعية</button>'
@@ -1159,8 +1240,14 @@
         '<div class="hrow-dots">' + list.map(function (m) {
           var p = G.paidMap(key)[m.id];
           var ex = G.exemptId(key) === m.id;
-          return '<span class="dot" data-paid="' + (ex ? 'x' : (p ? 1 : 0)) + '" title="' + esc(m.name) + (ex ? ' · صاحب الدور' : '') + '">' +
+          var st = ex ? 'x' : (p ? 1 : 0);
+          var out = '<span class="dot" data-paid="' + st + '" title="' + esc(m.name) + (ex ? ' · صاحب الدور' : '') + '">' +
             esc(m.name.charAt(0)) + '</span>';
+          if (m.name2) {
+            out += '<span class="dot dot--2" data-paid="' + st + '" title="' + esc(m.name2) + (ex ? ' · صاحب الدور' : '') + '">' +
+              esc(m.name2.charAt(0)) + '</span>';
+          }
+          return out;
         }).join('') + '</div></button>';
     });
     return html + '</div>' + sign();
@@ -1185,9 +1272,9 @@
       '<div class="field"><label for="f-amount">المبلغ الشهري من كل عضو</label>' +
       '<input class="inp" id="f-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (G.amount() ? money(G.amount()) : '') + '">' +
       '<span class="hint">بالجنيه. صاحب الدور مايدفعش في شهره، فالقبض = المبلغ × (عدد الأعضاء − ١).</span></div>' +
-      '<div class="field"><label for="f-count">عدد الأعضاء</label>' +
+      '<div class="field"><label for="f-count">عدد الأدوار (الشهور)</label>' +
       '<input class="inp" id="f-count" type="text" inputmode="numeric" autocomplete="off" value="' + ar(G.count()) + '">' +
-      '<span class="hint">من ٢ لـ ' + ar(MAX_COUNT) + '. عدد الشهور = عدد الأعضاء.</span></div>' +
+      '<span class="hint">من ٢ لـ ' + ar(MAX_COUNT) + '. الدور ممكن يشيل شخص واحد أو اتنين، وعدد الشهور = عدد الأدوار.</span></div>' +
       '<div class="field"><label for="f-month">شهر البداية</label>' +
       '<div class="two"><select class="sel" id="f-month">' + MONTHS.map(function (nm, idx) {
         return '<option value="' + idx + '"' + (idx === +G.startKey().slice(5, 7) - 1 ? ' selected' : '') + '>' + nm + '</option>';
@@ -1206,6 +1293,11 @@
       '<div class="field"><label for="me-phone">رقم انستاباي</label>' +
       '<input class="inp inp--text phone" id="me-phone" type="text" inputmode="tel" maxlength="30" value="' + esc(m ? m.phone : '') + '">' +
       '<span class="hint">بيظهر بشكل كبير في الشهر اللي بتقبض فيه.</span></div>' +
+      '<div class="field"><label for="me-name2">اسم تاني في نفس الدور (اختياري)</label>' +
+      '<input class="inp inp--text" id="me-name2" type="text" maxlength="30" placeholder="سيبها فاضية لو الدور ليك لوحدك" value="' + esc(m && m.name2 ? m.name2 : '') + '"></div>' +
+      '<div class="field"><label for="me-phone2">رقم انستاباي التاني</label>' +
+      '<input class="inp inp--text phone" id="me-phone2" type="text" inputmode="tel" maxlength="30" value="' + esc(m && m.phone2 ? m.phone2 : '') + '">' +
+      '<span class="hint">لو الدور بتاعك فيه شخص تاني: الاسمين والرقمين بيظهروا للكل في شهركو، وكل واحد فيكو بيرفع صورة تحويله.</span></div>' +
       '<button class="btn btn--ghost btn--small" data-act="save-me">حفظ بياناتي</button>' +
       '</div>';
 
@@ -1229,7 +1321,7 @@
     var total = G.amount() * G.owedMonthsFor(m.id);
     var paidAmt = paidN * G.amount();
     var html = topbar() + '<button class="back-today" data-act="back" style="margin-top:16px">&#8250; رجوع</button>' +
-      '<h2 class="page-title">' + esc(m.name) + '</h2>' + banner();
+      '<h2 class="page-title">' + esc(G.slotNames(m)) + '</h2>' + banner();
 
     html += '<div class="card"><div class="mdet">' +
       '<div class="mdet-row"><span>دفع لحد دلوقتي</span><b class="accent">' + money(paidAmt) + ' ج</b></div>' +
@@ -1237,7 +1329,9 @@
         (total - paidAmt > 0 ? money(total - paidAmt) + ' ج' : 'خلص') + '</b></div>' +
       '<div class="mdet-row"><span>إجمالي عليه</span><b>' + money(total) + ' ج</b></div>' +
       '<div class="mdet-row"><span>دوره</span><b>' + (mk ? ymLabel(mk) : '—') + '</b></div>' +
-      '<div class="mdet-row"><span>انستاباي</span><b class="phone">' + esc(m.phone || '—') + '</b></div>' +
+      G.slotPeople(m).map(function (p, pi) {
+        return '<div class="mdet-row"><span>انستاباي' + (G.isPair(m) ? ' · ' + esc(p.name) : '') + '</span><b class="phone">' + esc(p.phone || '—') + '</b></div>';
+      }).join('') +
       '</div></div>';
 
     html += '<h3 class="sec-title">الشهور</h3><div class="card card--flat"><div class="months" style="margin-top:0">' +
@@ -1249,15 +1343,17 @@
       }).join('') + '</div></div>';
 
     var recs = [];
-    Object.keys(G.paidMap()).forEach(function (k) {
-      var p = G.paidMap(k)[m.id];
-      if (p && p.hasReceipt) recs.push(k);
+    Object.keys(G.S.payments).forEach(function (k) {
+      var p = G.S.payments[k][m.id];
+      if (p && p.hasReceipt) recs.push({ k: k, slot: 1 });
+      if (p && p.hasReceipt2) recs.push({ k: k, slot: 2 });
     });
     if (recs.length) {
       html += '<h3 class="sec-title">صور التحويل</h3><div class="months">' +
-        recs.map(function (k) {
-          return '<button class="mon" data-act="receipt" data-month="' + k + '" data-uid="' + m.id + '">' +
-            ymName(k) + ' · شوف</button>';
+        recs.map(function (r) {
+          var who = G.isPair(m) ? ' · ' + esc(firstName(G.slotPeople(m)[r.slot - 1].name)) : '';
+          return '<button class="mon" data-act="receipt" data-month="' + r.k + '" data-uid="' + m.id + '" data-slot="' + r.slot + '">' +
+            ymName(r.k) + who + ' · شوف</button>';
         }).join('') + '</div>';
     }
     return html + sign();
@@ -1283,7 +1379,7 @@
 
   function pageReceipt(url) {
     return '<div class="backdrop" data-act="close-page-bg"><div class="sheet">' +
-      '<div class="sheet-head"><span class="sheet-title">صورة التحويل</span>' +
+      '<div class="sheet-head"><span class="sheet-title">' + esc((S.page && S.page.title) || 'صورة التحويل') + '</span>' +
       '<button class="sheet-x" data-act="close-page" aria-label="إغلاق">' +
       '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>' +
       '<img class="sheet-img" src="' + esc(url) + '" alt="صورة التحويل">' +
@@ -1414,20 +1510,24 @@
       return;
     }
     if (act === 'upload') {
+      var upSlot = +el.getAttribute('data-slot') || 1;
       G.pickImage(function (file) {
-        G.uploadReceipt(file, el.getAttribute('data-month'), function (err) {
+        G.uploadReceipt(file, el.getAttribute('data-month'), upSlot, function (err) {
           if (err) { S.err = err.message || String(err); render(); }
-          else { flash = 'اترفعت صورة التحويل'; render(); }
+          else { flash = upSlot === 2 ? 'اترفعت صورة التحويل التانية' : 'اترفعت صورة التحويل'; render(); }
         });
       });
       return;
     }
     if (act === 'receipt') {
       var rMonth = el.getAttribute('data-month'), rUid = el.getAttribute('data-uid');
+      var rSlot = +el.getAttribute('data-slot') || 1;
+      var rMem = G.memberById(rUid);
+      var rWho = G.isPair(rMem) && G.slotPeople(rMem)[rSlot - 1] ? G.slotPeople(rMem)[rSlot - 1].name : '';
       S.page = { type: 'loading' }; render();
-      G.openReceipt(rMonth, rUid, function (err, url) {
+      G.openReceipt(rMonth, rUid, rSlot, function (err, url) {
         if (err) { S.page = null; S.err = err.message || String(err); render(); return; }
-        S.page = { type: 'receipt', url: url }; render();
+        S.page = { type: 'receipt', url: url, title: 'صورة التحويل' + (rWho ? ' · ' + rWho : '') }; render();
       });
       return;
     }
@@ -1531,12 +1631,17 @@
   function doSaveMe() {
     var n = document.getElementById('me-name');
     var p = document.getElementById('me-phone');
+    var n2 = document.getElementById('me-name2');
+    var p2 = document.getElementById('me-phone2');
     var name = (n && n.value || '').trim().replace(/\s+/g, ' ');
     var phone = (p && p.value || '').trim();
+    var name2 = (n2 && n2.value || '').trim().replace(/\s+/g, ' ');
+    var phone2 = (p2 && p2.value || '').trim();
     if (name.length < 2) { S.err = 'اكتب اسمك (حرفين على الأقل).'; render(); return; }
-    G.saveMe({ name: name, phone: phone }, function (err) {
+    if (name2 && name2.length < 2) { S.err = 'اسم الشخص التاني حرفين على الأقل، أو سيب الخانة فاضية.'; render(); return; }
+    G.saveMe({ name: name, phone: phone, name2: name2, phone2: phone2 }, function (err) {
       if (err) { S.err = err.message || String(err); render(); }
-      else { S.err = ''; flash = 'اتحفظت بياناتك'; render(); }
+      else { S.err = ''; flash = name2 ? 'اتحفظت بياناتكو' : 'اتحفظت بياناتك'; render(); }
     });
   }
 
