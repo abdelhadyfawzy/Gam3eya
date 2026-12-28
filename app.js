@@ -55,6 +55,16 @@
   function ymDiff(a, b) { return (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7)); }
   function ymLabel(k) { return MONTHS[+k.slice(5, 7) - 1] + ' ' + ar(k.slice(0, 4)); }
   function ymName(k) { return MONTHS[+k.slice(5, 7) - 1]; }
+  // "مارس" لو شهر واحد (بالسنة)، أو "مارس و مايو" لو أكتر — بالسنة لكل شهر
+  // لو الشهور واقعة في سنين مختلفة.
+  function ymList(ks) {
+    if (!ks.length) return '';
+    if (ks.length === 1) return ymName(ks[0]) + ' ' + ar(ks[0].slice(0, 4));
+    var years = {}, multi = false;
+    ks.forEach(function (k) { years[k.slice(0, 4)] = 1; });
+    multi = Object.keys(years).length > 1;
+    return ks.map(function (k) { return ymName(k) + (multi ? ' ' + ar(k.slice(0, 4)) : ''); }).join(' و ');
+  }
   function toNum(v) {
     return parseFloat(String(v).replace(/[٠-٩]/g, function (d) { return AR.indexOf(d); }).replace(/[^\d.]/g, '')) || 0;
   }
@@ -1291,7 +1301,7 @@
   /* تصدير للجزء ٢ (الشاشات) */
   window.__G3 = {
     S: S, ar: ar, money: money, moneyS: moneyS, esc: esc, pad2: pad2, toNum: toNum,
-    todayKey: todayKey, ymAdd: ymAdd, ymDiff: ymDiff, ymLabel: ymLabel, ymName: ymName,
+    todayKey: todayKey, ymAdd: ymAdd, ymDiff: ymDiff, ymLabel: ymLabel, ymName: ymName, ymList: ymList,
     normCode: normCode, newCode: newCode, isNumericPhone: isNumericPhone, copyText: copyText,
     MONTHS: MONTHS, AR: AR, MAX_COUNT: MAX_COUNT, CODE_LEN: CODE_LEN, LS: LS,
     cfg: cfg, cfgReady: cfgReady, render: render, attach: attach, detach: detach, myLast: myLast,
@@ -1359,7 +1369,7 @@
   var G = window.__G3;
   var S = G.S;
   var ar = G.ar, money = G.money, moneyS = G.moneyS, esc = G.esc, ymAdd = G.ymAdd, ymDiff = G.ymDiff,
-      ymLabel = G.ymLabel, ymName = G.ymName, todayKey = G.todayKey, toNum = G.toNum,
+      ymLabel = G.ymLabel, ymName = G.ymName, ymList = G.ymList, todayKey = G.todayKey, toNum = G.toNum,
       normCode = G.normCode, newCode = G.newCode, copyText = G.copyText,
       isNumericPhone = G.isNumericPhone, MONTHS = G.MONTHS, MAX_COUNT = G.MAX_COUNT,
       CODE_LEN = G.CODE_LEN;
@@ -1917,7 +1927,7 @@
       money(G.amount() * Math.max(0, ts.length - 1)) + ' ج.' +
       (shared ? '<br>الدور المشترك بيتقسم بينهم: نصيب كل واحد ' + moneyS(G.amount() / 2) +
         ' ج في الدفع، و' + moneyS(G.amount() * Math.max(0, ts.length - 1) / 2) + ' ج من القبض.' : '') + '</p>';
-    if (G.isAdmin() && G.turnCount() > G.count()) {
+    if (G.isAdmin() && !G.schedule() && G.turnCount() > G.count()) {
       html += '<div class="card card--note"><b>عدد الشهور أقل من عدد الأدوار.</b><br>' +
         'عندك ' + ar(G.turnCount()) + ' دور و' + ar(G.count()) + ' شهر في الإعداد. الشهور بتتمدد لوحدها، ' +
         'بس الأفضل تظبطهم زي بعض.' +
@@ -1951,8 +1961,7 @@
     var admin = G.isAdmin();
     list.forEach(function (m, i) {
       var t = G.turnOfMember(m.id);
-      var ti = t ? ts.indexOf(t) : -1;
-      var mk = ti >= 0 ? ymAdd(G.startKey(), ti) : null;
+      var mk = t ? G.turnMonth(t) : null;
       var paidN = G.paidMonthsFor(m.id);
       var owed = G.owedMonthsFor(m.id);
       var pct = owed > 0 ? Math.min(100, Math.round((paidN / owed) * 100)) : 0;
@@ -1960,11 +1969,20 @@
       var inShared = t && t.members.length > 1;
       var an = m.partner ? G.memberById(m.partner) : null;
       var mks = G.memberMonths(m.id);
-      var ownT = G.ownTurnOf(m.id);
-      var ownMk = ownT ? ymAdd(G.startKey(), ts.indexOf(ownT)) : null;
-      var shareMks = mks.filter(function (k) { return k !== ownMk; });
-      var tag = (ownMk && shareMks.length) ? 'دور + نص'
-        : (shareMks.length && !ownMk) ? 'نصين'
+      var ownMks = [], shareMks = [];
+      G.turnsOfMember(m.id).forEach(function (tt) {
+        var kk = G.turnMonth(tt);
+        if (!kk) return;
+        if (tt.anchor.id === m.id) { if (ownMks.indexOf(kk) < 0) ownMks.push(kk); }
+        else if (shareMks.indexOf(kk) < 0) shareMks.push(kk);
+      });
+      ownMks.sort(); shareMks.sort();
+      var ownMk = ownMks[0] || null;
+      var tNow = G.collectorTurn(S.month);
+      var sharedNow = !!(tNow && tNow.members.length > 1 && tNow.members.some(function (x) { return x.id === m.id; }));
+      var tag = (ownMks.length && shareMks.length) ? 'دور + نص'
+        : (shareMks.length && !ownMks.length) ? 'نصين'
+        : (ownMks.length > 1) ? ar(ownMks.length) + ' أدوار'
         : m.ghost ? 'بدون حساب'
         : m.linkedTo ? 'حساب تاني لـ ' + firstName((G.memberById(m.linkedTo) || {}).name || '—')
         : (m.claimTo ? 'مستني تأكيد'
@@ -1974,12 +1992,14 @@
         '<div class="mcard-top"><span class="mcard-name">' + esc(G.slotNames(m)) + (mine ? ' (انت)' : '') +
         (tag ? ' <span class="tag">' + esc(tag) + '</span>' : '') + '</span>' +
         '<span class="mcard-turn"' + (mks.indexOf(S.month) >= 0 ? ' data-now="1"' : '') + '>' +
-        (mks.indexOf(S.month) >= 0 ? (inShared ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده')
-          : (ownMk && shareMks.length
-            ? 'دوره ' + ymName(ownMk) + ' + نص ' + shareMks.map(function (k) { return ymName(k); }).join(' و ')
-          : (!ownMk && shareMks.length ? 'نصين: ' + shareMks.map(function (k) { return ymName(k); }).join(' و ')
-          : (mk ? 'دوره ' + ymName(mk) + ' ' + ar(mk.slice(0, 4))
-          : (m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—')))))) + '</span></div>' +
+        (mks.indexOf(S.month) >= 0 ? (sharedNow ? 'بيقبضوا الشهر ده' : 'بيقبض الشهر ده')
+          : (function () {
+              var parts = [];
+              if (ownMks.length) parts.push('دوره ' + ymList(ownMks));
+              if (shareMks.length) parts.push((ownMks.length ? '+ نص ' : 'نصين: ') + ymList(shareMks));
+              if (parts.length) return parts.join(' ');
+              return m.linkedTo ? 'مربوط' : (m.claimTo ? 'مستني التأكيد' : '—');
+            })()) + '</span></div>' +
         '<div class="mcard-line"><span>دفع <b>' + ar(paidN) + '</b> من ' + ar(owed) + ' شهر</span>' +
         '<span class="muted phone">' + esc(G.slotPeople(m).map(function (p) { return p.phone || '—'; }).join(' · ')) + '</span></div>' +
         '<div class="bar" data-done="' + (owed > 0 && paidN >= owed ? '1' : '0') + '"><span style="width:' + pct + '%"></span></div>' +
